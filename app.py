@@ -3,7 +3,6 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-from streamlit_folium import st_folium
 
 # ── API key ────────────────────────────────────────────────────────────────────
 _ENV_FILE = Path(__file__).parent / ".env"
