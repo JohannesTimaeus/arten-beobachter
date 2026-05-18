@@ -20,7 +20,7 @@ from ui.components       import (
 )
 from ui.country_view     import build_country_chart, update_country_chart
 from ui.list_view        import build_article_grid, update_grid
-from ui.map_view         import build_map_placeholder, update_map
+from ui.map_view         import build_article_map, update_map
 from ui.timeline_view    import build_timeline_chart, update_timeline
 
 
@@ -68,7 +68,7 @@ def register_pages(env: dict[str, str]) -> None:
 
             with ui.tab_panels(tabs, value=t_map).classes("w-full"):
                 with ui.tab_panel(t_map):
-                    map_refs = build_map_placeholder()
+                    map_refs = build_article_map()
                 with ui.tab_panel(t_timeline):
                     timeline_chart = build_timeline_chart()
                 with ui.tab_panel(t_list):

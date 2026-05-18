@@ -128,6 +128,30 @@ Größte technische Hürde. NiceGUIs `ui.leaflet`:
 
 ---
 
+## Phase-5-Ergebnisse (2026-05-18)
+
+Folium → ``ui.leaflet`` ersetzt. Browser-Test bestätigt: Karte rendert,
+Marker erscheinen, Popups klickbar, Ländergrenzen sichtbar.
+
+**Architektur-Entscheidung:**
+- GeoJSON-Layer mit ``pointToLayer`` + ``onEachFeature`` als Roh-JS via
+  ``run_map_method(':addLayer', expr)`` — Funktions-Callbacks überleben
+  die JSON-Serialisierung von Python aus sonst nicht.
+- ``clear_layers()`` löscht beim Update auch den TileLayer → nach jedem
+  ``update_map()`` Tile-Layer neu anlegen.
+- Pro (data_source × species) ein eigener GeoJSON-Layer; Vorbereitung
+  für späteren Layer-Switch.
+
+**Verifiziert im Browser:**
+- TileLayer CartoDB Positron lädt
+- Natural-Earth-Ländergrenzen werden gezeichnet
+- iNat/GBIF-Marker: Art-Farbe, 5 px Radius, weiße Kontur
+- Medienmarker: blau #1565c0, 7 px, 55 % Opazität
+- Popups öffnen sich mit Titel-Link, Quelle, Datum, Ort, Foto (wenn vorhanden)
+- Tooltip auf Hover
+
+---
+
 ## Phase-4-Ergebnisse (2026-05-18)
 
 NiceGUI-UI komplett bis auf die Karte. Browser-Smoke-Test bestanden.
