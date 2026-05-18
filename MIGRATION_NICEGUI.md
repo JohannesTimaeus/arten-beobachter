@@ -128,6 +128,38 @@ Größte technische Hürde. NiceGUIs `ui.leaflet`:
 
 ---
 
+## Phase-2-Ergebnisse (2026-05-18)
+
+Ordnerstruktur etabliert. `src/` weiterhin unangetastet → Streamlit funktioniert.
+
+```
+species_in_media/
+├── api/                      # async HTTP-Layer (Phase 1) ✅
+├── services/                 # ✅ neu
+│   ├── cache.py              # API-kompatibel zu src/media_cache.py
+│   └── geocoding.py          # async add_locations(df, progress=...)
+├── ui/                       # ✅ Stubs angelegt (Phase 4/5 füllen)
+│   ├── pages.py
+│   ├── components.py
+│   ├── map_view.py
+│   ├── timeline_view.py
+│   ├── list_view.py
+│   └── country_view.py
+├── tests/                    # ✅ Equivalenz-Tests
+└── src/                      # ⏸ Streamlit-Bestand, intakt
+```
+
+**Equivalenz-Tests bestanden:**
+
+| Service | Test-Ergebnis |
+|---------|---------------|
+| `services/cache.py` | ✅ Pfad-Schema + Round-Trip identisch zu `src/media_cache.py` |
+| `services/geocoding.py` | ✅ alle 5 Testfälle (Geocoding-Treffer, Centroid-Fallback, Preset) konsistent |
+
+**Service-Layer-Klasse `MediaDashboard` folgt in Phase 3.**
+
+---
+
 ## Phase-1-Ergebnisse (2026-05-18)
 
 Alle 7 Datenquellen + Geocoder async portiert nach `api/`. `src/` unverändert,
