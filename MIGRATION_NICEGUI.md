@@ -1,0 +1,177 @@
+# Migrationsplan: Streamlit → NiceGUI
+
+**Branch:** `feature/nicegui-migration`
+**Stand:** 2026-05-18
+**Briefing:** `info for NiceGui/BRIEFING.md`
+
+---
+
+## Phase 0 — Vorbereitung
+
+- Branch `feature/nicegui-migration` anlegen
+- Sandbox-Test: Briefing-`app.py` lokal mit Beispiel-Endpoints zum Laufen bringen, NiceGUI-Konzepte verifizieren (`ui.leaflet`, `ui.echart`, `ui.aggrid`, `app.storage.tab`)
+- Aktuelle NiceGUI-Doku abrufen (https://nicegui.io/documentation)
+- **Open Issue klären:** HuggingFace Spaces unterstützt NiceGUI nur als **Docker Space** (nicht als Streamlit-Space). Falls Deploy-Kontinuität wichtig ist → neuer Space nötig oder Render/Fly.io als Alternative
+
+## Phase 1 — Backend asynchron machen
+
+Die bestehenden Clients in `src/` verwenden `requests` (synchron). Async-Umstellung ist Voraussetzung für NiceGUI:
+
+| Datei | Migration |
+|-------|-----------|
+| `src/inat_client.py` | `requests` → `httpx.AsyncClient` |
+| `src/gbif_client.py` | dito (5 parallele Pagination-Calls schon vorhanden — perfekt für `asyncio.gather`) |
+| `src/bluesky_client.py` | dito + async Auth-Token |
+| `src/guardian_client.py` | dito (Sektionen parallel statt sequentiell) |
+| `src/mastodon_client.py` | dito |
+| `src/rss_client.py` | `feedparser` ist sync — entweder in Threadpool via `asyncio.to_thread()` oder `aiohttp` + manuelles Parsing |
+| `src/kommunen_client.py` | dito |
+| `src/geocoder.py` | Nominatim-Calls async |
+
+Tests pro Modul: alte und neue Version geben identische Datensätze zurück.
+
+## Phase 2 — Neue Ordnerstruktur
+
+```
+species_in_media/
+├── app.py                    # nur ui.run()
+├── api/
+│   ├── http_client.py        # geteilter httpx.AsyncClient
+│   ├── inat.py               # (aus src/inat_client.py)
+│   ├── gbif.py
+│   ├── bluesky.py
+│   ├── guardian.py
+│   ├── mastodon.py
+│   ├── rss.py
+│   └── kommunen.py
+├── services/
+│   ├── dashboard.py          # orchestriert alle Quellen parallel
+│   ├── geocoding.py          # bestehend, async
+│   └── cache.py              # Parquet-Disk-Cache bleibt
+├── ui/
+│   ├── pages.py              # @ui.page('/')
+│   ├── components.py         # Karten, Filter, Banner
+│   ├── map_view.py           # ui.leaflet-Wrapper
+│   ├── timeline_view.py      # ui.echart-Wrapper
+│   ├── list_view.py          # ui.aggrid-Wrapper
+│   └── country_view.py
+└── species_config.py         # unverändert
+```
+
+## Phase 3 — Service-Layer
+
+Klasse `MediaDashboard` mit `load(species, sources, date_from, date_to, languages)`:
+- ruft alle aktiven Quellen via `asyncio.gather(..., return_exceptions=True)` parallel ab
+- aggregiert Fehler in `errors: list[str]` (statt `st.warning` pro Quelle)
+- liefert `DashboardData`-Dataclass mit verarbeiteten DataFrames
+
+Disk-Cache (`media_cache.py`) bleibt — wird vom Service-Layer benutzt, **bevor** API-Calls feuern. Zusätzlich `cachetools.TTLCache` als In-Memory-Schicht im API-Layer.
+
+## Phase 4 — UI-Migration
+
+**Mapping Streamlit → NiceGUI:**
+
+| Streamlit | NiceGUI |
+|-----------|---------|
+| `st.sidebar.checkbox` etc. | `ui.drawer()` mit `ui.checkbox`, mobile-klappbar |
+| `st.date_input` | `ui.date` |
+| `st.button` | `ui.button` mit `loading`-State während Fetch |
+| `st.tabs([...])` | `ui.tabs` + `ui.tab_panels` |
+| `streamlit.components.v1.html(folium_html)` | **`ui.leaflet`** (native, kein HTML-Injection nötig) |
+| Altair Bar Chart | `ui.echart` (oder `ui.plotly`) |
+| Markdown-Liste (`for row in df`) | `ui.aggrid` mit Pagination |
+| `st.session_state` | `app.storage.tab` |
+| `st.spinner` | `load_btn.props('loading')` + `ui.notify` |
+
+**Responsive Layout** (Briefing-Pflicht):
+- Mobile: `flex flex-col`, Sidebar als `ui.drawer` mit Burger-Toggle
+- Desktop: `flex flex-row` mit fixer linker Spalte
+- Karten-Grid: `grid-cols-1 md:grid-cols-2 xl:grid-cols-3`
+
+## Phase 5 — Folium → ui.leaflet
+
+Größte technische Hürde. NiceGUIs `ui.leaflet`:
+- direkt JavaScript-Leaflet, kein Folium-Wrapper
+- Marker via `m.marker(latlng=..., options={...})`
+- GeoJSON via `m.generic_layer('geoJSON', {...})`
+- Natural Earth Layer kann als GeoJSON eingebunden werden (Shapefile vorher konvertieren oder dynamisch via geopandas)
+- Vollbild-Button: Leaflet hat natives `L.control.fullscreen()` via Plugin
+
+`media_map.py` wird neu geschrieben — die `assign_countries()`-Logik aus geopandas bleibt.
+
+## Phase 6 — PWA + Deployment
+
+- `ui.run(pwa=True, title=..., favicon=...)`
+- Icons (192×192, 512×512) generieren — aus 🦋/🦫 als PNG
+- Manifest-Theme-Color setzen
+- Dockerfile für HuggingFace Docker Space schreiben
+- Secrets-Handling: `os.environ` weiter via `app.on_startup`
+
+## Phase 7 — Validierung & Migration-Cutover
+
+- Parallel-Test: beide Versionen mit gleichem Datensatz, Diff prüfen
+- Browser-Test auf Mobile (echte Geräte oder Chrome DevTools)
+- HF-Deploy auf separatem Space (`species-noticias-nicegui`), erst nach Bewährung in `main` mergen
+- Streamlit-`app.py` als `app_streamlit_legacy.py` archivieren (falls Rollback nötig)
+
+---
+
+## Geschätzte Gesamtzeit
+**12–17 produktive Sitzungen** — abhängig davon, wie tief wir bei einzelnen Quellen reingehen.
+
+## Risiken / offene Fragen
+
+1. **Folium-Feature-Parität:** Cluster-Marker, GeoJsonPopup, Natural-Earth-Boundaries — alles muss in Leaflet nachgebaut werden
+2. **HuggingFace-Deploy:** Docker-Space-Setup ist neu; eventuell auf Render/Fly.io ausweichen
+3. **`feedparser` ist synchron:** entweder via `asyncio.to_thread` (pragmatisch) oder ersetzen
+4. **Streamlit-Caches (`@st.cache_data`)** existieren nicht — falls vorhanden, müssen wir die abdecken
+
+---
+
+## Phase-1-Ergebnisse (2026-05-18)
+
+Alle 7 Datenquellen + Geocoder async portiert nach `api/`. `src/` unverändert,
+beide Versionen parallel verfügbar.
+
+| Quelle | URLs sync ↔ async | Speedup | Bemerkung |
+|--------|-------------------|---------|-----------|
+| iNaturalist | 6 ↔ 6 ✅ | 1.24× | Sequentielle Pagination beibehalten |
+| GBIF | 72 ↔ 72 ✅ | 1.91× | 5 Pages parallel |
+| Guardian | 1 ↔ 1 ✅ | 2.87× | 3 Sektionen parallel |
+| Bluesky | 213 ↔ 213 ✅ | **4.86×** | 6 Streams parallel (3 Terms × 2 Sprachen) |
+| Mastodon | 42 ↔ 42 ✅ | **15.43×** | 6 Streams parallel (2 Instanzen × 3 Tags) |
+| RSS | 9 ↔ 9 ✅ | 6.35× | 5 Feeds parallel, feedparser via `to_thread` |
+| Kommunen | 91 ↔ 91 ✅ | 9.27× | 3 Google-News-Queries parallel |
+| Geocoder | konsistent ✅ | n/a | Bewusst sequentiell (Nominatim 1 req/s) |
+
+**Gesamtbild:** Bei der echten App, die alle Quellen für eine Art kombiniert,
+wird der Speedup nochmal größer, weil dann auch die Quellen *untereinander*
+parallel laufen (in Phase 3 / Service-Layer).
+
+Vergleichs-Skripte unter `tests/compare_*.py`.
+
+---
+
+## Phase-0-Erkenntnisse (2026-05-18)
+
+### NiceGUI 3.12.0 installiert (Briefing erwartete 2.x)
+
+**Breaking Changes gegenüber Briefing:**
+- `ui.run(pwa=True)` existiert **nicht mehr**. PWA-Setup muss in Phase 6 via eigenem `manifest.json` und Service-Worker erfolgen.
+- `app.storage.tab` erfordert in `@ui.page`-Funktionen **vor** dem Zugriff: `await ui.context.client.connected()`
+
+**Verifiziert:**
+- `ui.leaflet(center=..., zoom=..., options=..., additional_resources=...)` mit Methoden `marker()`, `tile_layer()`, `generic_layer()`, `image_overlay()`, `wms_layer()` — passt für unsere Map-Migration
+- Marker-API: `m.marker(latlng=(lat, lng), options={...})`
+- Briefing-`app.py` läuft nach den zwei Fixes oben: HTTP 200, Server stabil, Page rendert (API-Calls schlagen erwartungsgemäß fehl, da Beispiel-Endpoints `example.com`)
+
+### HuggingFace Docker Space
+
+- NiceGUI lässt sich als Docker Space deployen
+- **Wichtig:** Default-Port muss `7860` sein (oder `app_port: 7860` in `README.md`-YAML)
+- Secrets via `os.environ.get()` zur Runtime → bestehende `_load_env()`-Logik kompatibel
+- **Persistenz-Problem:** Parquet-Cache in `data/articles/` überlebt Container-Restart nicht. Optionen:
+  - `/data`-Volume (kostenpflichtig)
+  - Hub-Dataset als Speicher (kostenlos, via `huggingface_hub`)
+  - In-Memory-Cache akzeptieren, Daten bei Bedarf neu fetchen
+- Neuer Space: `species-noticias-nicegui` (Docker SDK), alter Streamlit-Space bleibt bestehen
