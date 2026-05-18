@@ -128,6 +128,34 @@ Größte technische Hürde. NiceGUIs `ui.leaflet`:
 
 ---
 
+## Phase-4-Ergebnisse (2026-05-18)
+
+NiceGUI-UI komplett bis auf die Karte. Browser-Smoke-Test bestanden.
+
+**Neue Module:**
+- `app_nicegui.py` — Entry-Point mit `ui.run()`, Lifecycle-Hooks für httpx-Client
+- `ui/components.py` — Filter-Drawer, KPI-Row, Error-Banner; State via `app.storage.tab`
+- `ui/pages.py` — `@ui.page('/')` verdrahtet Drawer + Header + Tabs + Lade-Aktion
+- `ui/timeline_view.py` — `ui.echart` Stacked Bar (Tag × Art)
+- `ui/list_view.py` — `ui.aggrid` mit Pagination + HTML-Hyperlinks
+- `ui/country_view.py` — `ui.echart` horizontaler Bar-Chart Top-20 Länder
+- `ui/map_view.py` — Placeholder (echte Leaflet-Karte in Phase 5)
+- `services/countries.py` — `assign_countries` aus `src/media_map.py` extrahiert
+
+**Sidebar-Korrekturen aus Smoke-Test:**
+- Sprach-Auswahl mit Klartextnamen + „Alle Sprachen"-Option
+- Progress-Bar 12 px hoch (statt Default 4 px) mit Prozentanzeige
+- Drawer-Referenz korrekt an Header-Burger-Button durchgereicht
+
+**Was funktioniert:**
+- Drawer auf/zu, alle Filter binden auf `app.storage.tab`
+- Lade-Button mit Loading-State und Live-Progress (Callback aus MediaDashboard)
+- Tabs: Karte (Placeholder), Zeitverlauf, Liste, Länder — alle gefüllt nach Abruf
+- Fehler-Banner statt `ui.notify`-Spam
+- Cache: zweiter Abruf der gleichen Kombination erscheint sofort
+
+---
+
 ## Phase-3-Ergebnisse (2026-05-18)
 
 `services/dashboard.py` mit `MediaDashboard.load(...)` orchestriert alle
