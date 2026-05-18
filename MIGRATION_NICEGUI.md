@@ -128,6 +128,33 @@ Größte technische Hürde. NiceGUIs `ui.leaflet`:
 
 ---
 
+## Phase-3-Ergebnisse (2026-05-18)
+
+`services/dashboard.py` mit `MediaDashboard.load(...)` orchestriert alle
+(Art × Quelle)-Kombinationen parallel über `asyncio.as_completed` (Live-
+Progress), Cache-First, mit Geocoding-Pass für Medienquellen, fehler-
+tolerant via `return_exceptions=True`-Pattern (pro Quelle, nicht global).
+
+**Datenstrukturen:**
+- `SourceResult` — pro (Art × Quelle): df, error, from_cache, duration_s
+- `DashboardData` — aggregiert: df (dedupliziert nach URL), per_source,
+  errors, fetched_at, counts_by_source()
+
+**End-to-End-Test** (`tests/test_dashboard.py`, 1 Art × 4 Quellen):
+
+| Lauf | Zeilen | Dauer | Bemerkung |
+|------|--------|-------|-----------|
+| refresh=True (fresh) | 1818 | 8.78 s | 4 Quellen parallel, iNat war Bottleneck |
+| refresh=False (cache) | 1818 | 0.02 s | **554× schneller**, 4/4 Cache-Hits |
+
+Counts: GBIF 1174 · iNat 600 · Mastodon 42 · RSS 2. 0 Fehler.
+
+**Cache-Schlüssel-Kompatibilität:** identisches Schema zu `app.py:_cache_langs`
+→ vorhandene `data/articles/*.parquet`-Dateien aus der Streamlit-Version
+funktionieren auch in der neuen Architektur.
+
+---
+
 ## Phase-2-Ergebnisse (2026-05-18)
 
 Ordnerstruktur etabliert. `src/` weiterhin unangetastet → Streamlit funktioniert.
