@@ -7,9 +7,25 @@ zum ``MediaDashboard.load()``-Service.
 
 from __future__ import annotations
 
+import time
+
 from nicegui import app, ui
 
 from services.dashboard  import MediaDashboard
+
+# Erfahrungswerte aus Phase-1-Tests (in Sekunden, frisch ohne Cache).
+# Cache-Hits bringen die Schätzung nicht durcheinander, weil die echte
+# Source-Completion den geschätzten Fortschritt zurückzieht (max-Fusion).
+_SOURCE_SECONDS = {
+    "inat":     8.0,
+    "gbif":     3.0,
+    "guardian": 3.0,
+    "bluesky":  4.0,
+    "mastodon": 2.0,
+    "rss":      2.0,
+    "kommunen": 2.0,
+}
+_DEFAULT_WEIGHT = 2.0
 from ui.components       import (
     build_error_banner,
     build_filter_drawer,
@@ -83,7 +99,7 @@ def register_pages(env: dict[str, str]) -> None:
             """Click-Handler für den Abrufen-Button."""
             sources_dict = storage.get("sources", {})
             selected_species = storage.get("species")
-            if not selected_species or selected_species == "— bitte wählen —":
+            if not selected_species:
                 ui.notify("Bitte eine Art auswählen.", type="warning")
                 return
             active_sources = [s for s, on in sources_dict.items() if on]
@@ -102,13 +118,42 @@ def register_pages(env: dict[str, str]) -> None:
 
             drawer_refs["load_button"].props("loading")
             drawer_refs["load_button"].props("disable")
-            drawer_refs["progress"].set_visibility(True)
             drawer_refs["progress"].set_value(0)
-            drawer_refs["status"].set_text("Starte Abruf…")
+            drawer_refs["progress_label"].set_text("0 %")
+
+            # ── Realistische Fortschrittsschätzung ─────────────────────────
+            #
+            # Idee: Wir kennen typische Laufzeiten pro Quelle (frisch). Der
+            # Balken steigt ZEITBASIERT linear gegen 95 %; jeder fertige
+            # Quellen-Aufruf legt sein Gewicht in die "abgeschlossene"
+            # Schale. Der angezeigte Wert ist das Maximum aus beiden — so
+            # bleibt der Balken bei schnellen Quellen nicht hängen und
+            # springt bei langsamen nicht.
+            weights = {s: _SOURCE_SECONDS.get(s, _DEFAULT_WEIGHT) for s in active_sources}
+            total_weight = max(sum(weights.values()), 0.1)
+            done_weight  = {"value": 0.0}
+            start_t      = time.monotonic()
+            est_total    = total_weight
+
+            drawer_refs["status"].set_text(f"Starte Abruf… (~{est_total:.0f}s)")
+
+            def tick():
+                elapsed = time.monotonic() - start_t
+                time_frac = min(elapsed / est_total, 0.95)
+                done_frac = done_weight["value"] / total_weight
+                frac = max(time_frac, done_frac)
+                drawer_refs["progress"].set_value(frac)
+                drawer_refs["progress_label"].set_text(
+                    f"{int(frac * 100)} % · {elapsed:.0f}s / ~{est_total:.0f}s"
+                )
+
+            ticker = ui.timer(0.25, tick)
 
             async def progress(source: str, done: int, total: int):
-                drawer_refs["progress"].set_value(done / total)
-                drawer_refs["status"].set_text(f"{done}/{total}: {source}")
+                done_weight["value"] += weights.get(source, _DEFAULT_WEIGHT)
+                drawer_refs["status"].set_text(
+                    f"{done}/{total} · {source} ({weights.get(source, _DEFAULT_WEIGHT):.0f}s)"
+                )
 
             try:
                 data = await dashboard.load(
@@ -120,10 +165,16 @@ def register_pages(env: dict[str, str]) -> None:
                     progress=progress,
                 )
             except Exception as e:
+                ticker.deactivate()
                 ui.notify(f"Unerwarteter Fehler: {e}", type="negative")
                 drawer_refs["load_button"].props(remove="loading disable")
-                drawer_refs["progress"].set_visibility(False)
+                drawer_refs["progress"].set_value(0)
+                drawer_refs["progress_label"].set_text("0 %")
                 return
+
+            ticker.deactivate()
+            drawer_refs["progress"].set_value(1.0)
+            drawer_refs["progress_label"].set_text("100 %")
 
             # ── UI aktualisieren ───────────────────────────────────────────────
             time_label.set_text(data.fetched_at.strftime("%H:%M:%S"))

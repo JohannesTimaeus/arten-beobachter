@@ -19,7 +19,12 @@ from api.http_client import close_client, init_client
 from ui.pages        import register_pages
 
 
-_ENV_FILE = Path(__file__).parent / ".env"
+_ROOT     = Path(__file__).parent
+_ENV_FILE = _ROOT / ".env"
+_STATIC   = _ROOT / "static"
+
+# Eigene JS/CSS-Helper unter /static/ ausliefern (z. B. Leaflet-Erweiterungen).
+app.add_static_files("/static", str(_STATIC))
 
 
 def _load_env() -> dict[str, str]:

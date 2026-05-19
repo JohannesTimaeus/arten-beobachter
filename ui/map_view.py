@@ -1,17 +1,19 @@
 """Leaflet-Karte für species_in_media (NiceGUI ``ui.leaflet``).
 
-Aufbau identisch zur Streamlit/Folium-Version:
-- TileLayer: CartoDB Positron (heller, neutraler Hintergrund)
-- Ländergrenzen-Layer aus Natural Earth (services/countries)
-- Fundortdaten (iNat/GBIF): Art-Farbe, kleine gefüllte Kreise
-- Mediendaten (Bluesky, Guardian, Mastodon, RSS, Kommunen): blau,
-  größer und halbtransparent
-- Popup pro Marker mit Titel-Link, Quelle, Datum, Ort, ggf. Foto
+Aufbau wie in der Streamlit/Folium-Version:
+- TileLayer: CartoDB Positron
+- Ländergrenzen-Overlay aus Natural Earth (services/countries)
+- Pro (Quelle × Art) ein eigener Overlay-Layer
+  - Fundortdaten (iNat/GBIF): Art-Farbe, kleine Punkte
+  - Mediendaten: blau, größer, halbtransparent
+- Layer-Control rechts oben zum Ein-/Ausschalten
+- Vollbild-Control links oben
+- Popup mit Titel-Link, Quelle, Datum, Ort, optional Foto
 
-Die GeoJSON-Layer werden via ``run_map_method(':addLayer', ...)`` als
-Roh-JS injiziert, weil Funktions-Callbacks (``pointToLayer``,
-``onEachFeature``) die JSON-Serialisierung von Python aus nicht
-überleben würden.
+Die GeoJSON-Layer + Controls werden via ``run_map_method`` an die in
+``static/sm_leaflet_helpers.js`` registrierten Map-Prototype-Methoden
+delegiert. Diese Methoden tragen Funktions-Callbacks (``pointToLayer``,
+``onEachFeature``) auf JS-Seite, wo sie überleben.
 """
 
 from __future__ import annotations
@@ -25,12 +27,30 @@ from nicegui import ui
 from services.countries import load_europe_boundaries
 from species_config     import SPECIES
 
-# Quellen mit präzisen GPS-Koordinaten (Fundortdaten); alle anderen sind Medien
 _COORD_SOURCES = {"inat", "gbif"}
-
-# Farbgebung
 _MEDIA_BLUE = "#1565c0"
 _FALLBACK_SPECIES_COLOR = "#1a7a4a"
+
+_CARTO_TILES = "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png"
+_CARTO_OPTIONS = {
+    "attribution": "© OpenStreetMap · © CARTO",
+    "maxZoom":     19,
+    "subdomains":  "abcd",
+}
+
+_SOURCE_LABELS_LONG = {
+    "inat":     "iNaturalist 🔬",
+    "gbif":     "GBIF 🌍",
+    "bluesky":  "Bluesky 🦋",
+    "mastodon": "Mastodon 🐘",
+    "guardian": "The Guardian 📰",
+    "rss":      "NGO-Feeds 📡",
+    "kommunen": "Kommunen 🏛️",
+}
+
+# Pfad zum benutzerdefinierten JS-Helper; muss in app_nicegui.py via
+# app.add_static_files("/static", ...) ausgeliefert werden.
+HELPER_URL = "/static/sm_leaflet_helpers.js"
 
 
 # ── Karte initialisieren ───────────────────────────────────────────────────────
@@ -46,11 +66,23 @@ def build_article_map() -> dict:
             ui.space()
             refs["status"] = ui.label("").classes("text-caption text-grey-7")
 
-        refs["map"] = (
-            ui.leaflet(center=(51.0, 10.0), zoom=4)
-              .classes("w-full")
-              .style("height: 600px")
+        m = (
+            ui.leaflet(
+                center=(51.0, 10.0),
+                zoom=4,
+                additional_resources=[HELPER_URL],
+            )
+            .classes("w-full")
+            .style("height: 600px")
         )
+        # Default-OSM-TileLayer durch CartoDB Positron ersetzen (heller, neutraler).
+        m.clear_layers()
+        m.tile_layer(url_template=_CARTO_TILES, options=_CARTO_OPTIONS)
+
+        refs["map"] = m
+        refs["fullscreen_added"]  = False
+        refs["boundaries_loaded"] = False
+
     return refs
 
 
@@ -58,141 +90,108 @@ def build_article_map() -> dict:
 
 
 def update_map(refs: dict, df: pd.DataFrame) -> None:
-    """Befülle die Karte mit Markern aus df. Bestehende Layer werden gelöscht."""
+    """Befülle die Karte mit Overlay-Layern aus df."""
     m: ui.leaflet = refs["map"]
 
-    # NiceGUI's clear_layers entfernt auch den TileLayer → danach neu anlegen
+    # Vor neuem Datenstand: alte Layer raus, Tile-Layer neu setzen
+    # (clear_layers entfernt auch unsere Tile).
     m.clear_layers()
-    m.tile_layer(
-        url_template="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-        options={
-            "attribution": "© OpenStreetMap · © CARTO",
-            "maxZoom": 19,
-            "subdomains": "abcd",
-        },
-    )
+    m.tile_layer(url_template=_CARTO_TILES, options=_CARTO_OPTIONS)
+    # Ländergrenzen werden bei jedem Update neu gezogen, da clear_layers
+    # sie ebenfalls entfernt hätte – wir merken sie nur in der Helper-
+    # Methode, die idempotent ist.
+    refs["boundaries_loaded"] = False
 
-    # ── Ländergrenzen (Natural Earth) ─────────────────────────────────────────
-    europe_gdf = load_europe_boundaries()
-    if europe_gdf is not None and not europe_gdf.empty:
-        boundary_geojson = json.loads(europe_gdf.to_json())
-        m.run_map_method(
-            ":addLayer",
-            f"L.geoJSON({json.dumps(boundary_geojson)}, "
-            "{style: {color: '#555', weight: 0.8, fill: false, opacity: 0.7}, "
-            "interactive: false})"
-        )
+    # Ländergrenzen + Vollbild-Button nur beim ersten Update setzen
+    if not refs["boundaries_loaded"]:
+        europe_gdf = load_europe_boundaries()
+        if europe_gdf is not None and not europe_gdf.empty:
+            boundary_geojson = json.loads(europe_gdf.to_json())
+            m.run_map_method(":smSetBoundaries", json.dumps(boundary_geojson))
+        refs["boundaries_loaded"] = True
 
-    # ── Marker ────────────────────────────────────────────────────────────────
+    if not refs["fullscreen_added"]:
+        m.run_map_method("smAddFullscreenControl")
+        refs["fullscreen_added"] = True
+
+    # Marker
     if df.empty or "lat" not in df.columns:
         refs["status"].set_text("Keine Einträge.")
+        m.run_map_method(":smRebuildOverlays", "[]")
         return
 
     plotted = df.dropna(subset=["lat", "lon"]).copy()
     if plotted.empty:
         refs["status"].set_text("Keine verorteten Einträge.")
+        m.run_map_method(":smRebuildOverlays", "[]")
         return
 
     if "data_source" not in plotted.columns:
         plotted["data_source"] = "unknown"
 
-    # In Gruppen aufteilen: jede Quelle × Art bekommt einen eigenen Layer,
-    # damit später ein Layer-Switch möglich ist (Phase 6+).
+    specs = _build_layer_specs(plotted)
+    m.run_map_method(":smRebuildOverlays", json.dumps(specs))
+
+    refs["status"].set_text(
+        f"{len(plotted)}/{len(df)} verortet · {len(specs)} Layer"
+    )
+
+
+# ── Layer-Specs für JS-Helper ──────────────────────────────────────────────────
+
+
+def _build_layer_specs(plotted: pd.DataFrame) -> list[dict]:
+    """Pro (Quelle × Art) ein Spec für smRebuildOverlays."""
+    specs: list[dict] = []
+
     occ_df   = plotted[plotted["data_source"].isin(_COORD_SOURCES)]
     media_df = plotted[~plotted["data_source"].isin(_COORD_SOURCES)]
 
-    n_occ_layers = 0
+    # Sortierung: Fundortdaten zuerst, dann Medien — passend zur Legenden-Reihenfolge
     for (dsrc, species_key), grp in occ_df.groupby(["data_source", "species_key"]):
         color = SPECIES.get(species_key, {}).get("color", _FALLBACK_SPECIES_COLOR)
-        _add_circle_layer(m, grp, fill_color=color, radius=5, fill_opacity=1.0,
-                          stroke_color="white", stroke_weight=1.5)
-        n_occ_layers += 1
+        specs.append({
+            "name":    f"{_SOURCE_LABELS_LONG.get(dsrc, dsrc)} · {species_key} ({len(grp)})",
+            "style":   {
+                "radius":      5,
+                "fillColor":   color,
+                "color":       "white",
+                "weight":      1.5,
+                "fillOpacity": 1.0,
+                "opacity":     1.0,
+            },
+            "geojson": _make_geojson(grp),
+        })
 
-    n_media_layers = 0
     for (dsrc, species_key), grp in media_df.groupby(["data_source", "species_key"]):
-        _add_circle_layer(m, grp, fill_color=_MEDIA_BLUE, radius=7, fill_opacity=0.55,
-                          stroke_color=_MEDIA_BLUE, stroke_weight=1)
-        n_media_layers += 1
+        specs.append({
+            "name":    f"{_SOURCE_LABELS_LONG.get(dsrc, dsrc)} · {species_key} ({len(grp)})",
+            "style":   {
+                "radius":      7,
+                "fillColor":   _MEDIA_BLUE,
+                "color":       _MEDIA_BLUE,
+                "weight":      1,
+                "fillOpacity": 0.55,
+                "opacity":     1.0,
+            },
+            "geojson": _make_geojson(grp),
+        })
 
-    n_total = len(plotted)
-    n_all   = len(df)
-    refs["status"].set_text(
-        f"{n_total}/{n_all} verortet · "
-        f"{len(occ_df)} Fundorte · {len(media_df)} Mediendaten"
-    )
-
-
-# ── GeoJSON-Layer-Helper ───────────────────────────────────────────────────────
-
-
-def _add_circle_layer(
-    m: ui.leaflet,
-    grp: pd.DataFrame,
-    *,
-    fill_color:     str,
-    radius:         int,
-    fill_opacity:   float,
-    stroke_color:   str,
-    stroke_weight:  float,
-) -> None:
-    """Füge einen GeoJSON-Layer mit Circle-Markern + Popups hinzu."""
-    geojson = _make_geojson(grp)
-    if not geojson["features"]:
-        return
-
-    # JS-Expression: L.geoJSON mit pointToLayer (CircleMarker) und
-    # onEachFeature (Popup + Tooltip). Stil kommt aus den festen Werten,
-    # die wir hier in den JS-Quelltext rein-formatieren.
-    style_js = json.dumps({
-        "radius":      radius,
-        "fillColor":   fill_color,
-        "color":       stroke_color,
-        "weight":      stroke_weight,
-        "fillOpacity": fill_opacity,
-        "opacity":     1.0,
-    })
-    data_js = json.dumps(geojson)
-
-    js_expr = (
-        f"L.geoJSON({data_js}, {{"
-        f"pointToLayer: function(f, ll) {{ return L.circleMarker(ll, {style_js}); }}, "
-        f"onEachFeature: function(f, layer) {{"
-        f"  if (f.properties && f.properties.popup) {{"
-        f"    layer.bindPopup(f.properties.popup, {{maxWidth: 360, autoPan: true}});"
-        f"  }}"
-        f"  if (f.properties && f.properties.tooltip) {{"
-        f"    layer.bindTooltip(f.properties.tooltip);"
-        f"  }}"
-        f"}}"
-        f"}})"
-    )
-    m.run_map_method(":addLayer", js_expr)
+    return specs
 
 
 # ── Popup-HTML + GeoJSON-Feature ───────────────────────────────────────────────
 
 
-_SOURCE_LABELS_LONG = {
-    "inat":     "iNaturalist",
-    "gbif":     "GBIF",
-    "bluesky":  "Bluesky",
-    "mastodon": "Mastodon",
-    "guardian": "The Guardian",
-    "rss":      "NGO-Feeds",
-    "kommunen": "Kommunen",
-}
-
-
 def _popup_html(row: pd.Series) -> str:
-    """Identische Popup-Struktur wie in src/media_map._popup_html."""
     title     = html.escape(str(row.get("title") or ""))[:200]
     source    = html.escape(str(row.get("source_name") or ""))
     dsrc      = _SOURCE_LABELS_LONG.get(row.get("data_source", ""), row.get("data_source", ""))
     date      = str(row.get("published_date") or "")[:10]
-    url       = html.escape(str(row.get("url") or ""))
+    url       = html.escape(str(row.get("url") or ""), quote=True)
     loc       = html.escape(str(row.get("location_name") or ""))
     desc      = html.escape(str(row.get("description") or ""))[:200]
-    photo_url = html.escape(str(row.get("photo_url") or ""))
+    photo_url = html.escape(str(row.get("photo_url") or ""), quote=True)
 
     loc_row   = f"<tr><td><b>Ort</b></td><td>{loc}</td></tr>" if loc else ""
     desc_row  = (
@@ -225,7 +224,6 @@ def _popup_html(row: pd.Series) -> str:
 
 
 def _make_geojson(grp: pd.DataFrame) -> dict:
-    """Kompaktes GeoJSON FeatureCollection für die Gruppe."""
     features = []
     for _, row in grp.iterrows():
         title = str(row.get("title", ""))[:80]

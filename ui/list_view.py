@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import html
+
 import pandas as pd
 from nicegui import ui
 
 from species_config import SPECIES
 
-# Symbol-Mapping (gleich wie in der Streamlit-Version)
 _SRC_ICONS = {
     "inat":     "🔬",
     "gbif":     "🌍",
@@ -19,57 +20,82 @@ _SRC_ICONS = {
 }
 
 
+def _safe(val) -> str:
+    """pandas NaN/None → leerer String; alles andere → str(val)."""
+    if val is None:
+        return ""
+    if isinstance(val, float) and pd.isna(val):
+        return ""
+    return str(val)
+
+
 def _row_to_record(row: pd.Series) -> dict:
-    icon  = SPECIES.get(row.get("species_key", ""), {}).get("icon", "📰")
-    src_icon = _SRC_ICONS.get(row.get("data_source", ""), "")
-    title = row.get("title") or "(kein Titel)"
-    url   = row.get("url") or ""
-    title_html = (
-        f'<a href="{url}" target="_blank" rel="noopener">{icon}{src_icon} {title}</a>'
-        if url else f"{icon}{src_icon} {title}"
-    )
+    species_key = _safe(row.get("species_key"))
+    data_source = _safe(row.get("data_source"))
+
+    icon     = SPECIES.get(species_key, {}).get("icon", "📰")
+    src_icon = _SRC_ICONS.get(data_source, "")
+
+    title_raw = _safe(row.get("title")) or "(kein Titel)"
+    url       = _safe(row.get("url"))
+    title_esc = html.escape(title_raw)
+    url_esc   = html.escape(url, quote=True)
+
+    if url:
+        title_html = (
+            f'<a href="{url_esc}" target="_blank" rel="noopener" '
+            f'style="color:#1565c0;text-decoration:none">'
+            f'{icon}{src_icon} {title_esc}</a>'
+        )
+    else:
+        title_html = f"{icon}{src_icon} {title_esc}"
+
     return {
-        "date":   str(row.get("published_date") or "")[:10],
-        "species": row.get("species_key", ""),
-        "source": row.get("source_name", ""),
-        "src":    row.get("data_source", ""),
-        "title":  title_html,
-        "place":  row.get("location_name") or "",
+        "date":    _safe(row.get("published_date"))[:10],
+        "species": species_key,
+        "src":     data_source,
+        "title":   title_html,
+        "source":  _safe(row.get("source_name")),
+        "place":   _safe(row.get("location_name")),
     }
 
 
 def build_article_grid() -> ui.aggrid:
-    """Erzeuge leeres AG-Grid. Mit ``update_grid(grid, df)`` befüllen."""
+    """Erzeuge leeres AG-Grid. Mit ``update_grid(grid, df)`` befüllen.
+
+    ``html_columns=[3]`` markiert die Titel-Spalte als HTML — NiceGUI setzt
+    dafür intern einen Cell-Renderer. **Kein eigener cellRenderer** in der
+    Column-Def, sonst überschreibt er den HTML-Renderer.
+    """
     return ui.aggrid({
         "columnDefs": [
-            {"headerName": "Datum",  "field": "date",   "width": 110,
-             "sortable": True, "filter": True},
-            {"headerName": "Art",    "field": "species", "width": 140,
+            {"headerName": "Datum",  "field": "date",    "width": 110,
+             "sortable": True, "filter": True, "sort": "desc"},
+            {"headerName": "Art",    "field": "species", "width": 160,
              "sortable": True, "filter": True},
             {"headerName": "Quelle", "field": "src",     "width": 110,
              "sortable": True, "filter": True},
             {"headerName": "Titel",  "field": "title",   "flex": 2,
              "filter": True, "wrapText": True, "autoHeight": True,
-             # HTML-Renderer für anklickbare Links
-             ":cellRenderer": "(p) => p.value"},
-            {"headerName": "Medium", "field": "source",  "width": 180,
+             "minWidth": 300},
+            {"headerName": "Medium", "field": "source",  "width": 200,
              "sortable": True, "filter": True},
-            {"headerName": "Ort",    "field": "place",   "width": 150,
+            {"headerName": "Ort",    "field": "place",   "width": 180,
              "sortable": True, "filter": True},
         ],
         "rowData":            [],
         "pagination":         True,
-        "paginationPageSize": 20,
+        "paginationPageSize": 25,
         "domLayout":          "normal",
-        "defaultColDef":      {"resizable": True},
-    }, html_columns=[3]).classes("w-full h-96")
+        "animateRows":        False,
+        "defaultColDef":      {"resizable": True, "sortable": True, "filter": True},
+    }, html_columns=[3]).classes("w-full").style("height: 600px")
 
 
 def update_grid(grid: ui.aggrid, df: pd.DataFrame) -> None:
-    """Granulares Update der Tabelle ohne Rebuild."""
+    """Granulares Update der Tabelle."""
     if df.empty:
         grid.options["rowData"] = []
     else:
-        records = [_row_to_record(row) for _, row in df.iterrows()]
-        grid.options["rowData"] = records
+        grid.options["rowData"] = [_row_to_record(row) for _, row in df.iterrows()]
     grid.update()

@@ -37,7 +37,7 @@ LANG_OPTIONS = {
 def init_state(storage: dict, env: dict[str, str]) -> dict:
     """Setze Defaults im ``app.storage.tab``-Dict, falls noch nicht vorhanden."""
     today = date.today()
-    storage.setdefault("species",   "")
+    storage.setdefault("species",   None)
     storage.setdefault("sources",   {
         "inat":     True,
         "gbif":     True,
@@ -75,11 +75,13 @@ def build_filter_drawer(
 
         # ── Art ────────────────────────────────────────────────────────────────
         ui.label("Art").classes("text-subtitle2 mt-2")
-        species_options = ["— bitte wählen —"] + list(SPECIES.keys())
         ui.select(
-            species_options,
-            value=storage.get("species") or "— bitte wählen —",
-        ).bind_value(storage, "species").classes("w-full")
+            options=list(SPECIES.keys()),
+            label="Art auswählen",
+            value=storage.get("species"),
+        ).bind_value(storage, "species").props(
+            "clearable outlined dense"
+        ).classes("w-full")
 
         ui.separator().classes("mt-3")
 
@@ -130,12 +132,17 @@ def build_filter_drawer(
               .props("color=primary")
               .classes("w-full")
         )
+        # Progress-Balken ist immer sichtbar (idle = 0 %). Eigene CSS-Höhe +
+        # Rahmen, damit auch die leere Spur sofort erkennbar ist.
         refs["progress"] = (
-            ui.linear_progress(value=0, size="12px", show_value=True)
-              .props("color=primary track-color=grey-4 instant-feedback rounded")
+            ui.linear_progress(value=0, size="14px", show_value=False)
+              .props("color=primary track-color=grey-5 rounded")
               .classes("w-full mt-2")
+              .style("border:1px solid #999; border-radius:4px; overflow:hidden")
         )
-        refs["progress"].set_visibility(False)
+        refs["progress_label"] = (
+            ui.label("0 %").classes("text-caption text-grey-8 mt-1 self-center")
+        )
         refs["status"] = ui.label("").classes("text-caption text-grey-7")
 
         ui.separator().classes("mt-3")
