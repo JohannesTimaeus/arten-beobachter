@@ -1,0 +1,35 @@
+# Build-/Cache-Artefakte
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Lokale Konfiguration, NICHT in das Image kopieren
+.env
+huggingface_token.txt
+*.eml
+
+# Test-Cache + Geocode-Cache (werden zur Laufzeit neu aufgebaut)
+data/articles/
+data/geocache.json
+
+# Streamlit-spezifische Artefakte
+.streamlit/
+
+# Git-Verzeichnis nicht ins Image (LFS-Daten kommen über das Filesystem)
+.git/
+.gitattributes
+
+# Editor / VCS
+.vscode/
+.idea/
+*.swp
+
+# NiceGUI-Storage (Tab-Sessions) wird zur Laufzeit angelegt
+.nicegui/
+
+# Briefing-Dateien, nur lokal relevant
+"info for NiceGui"/
+docs/
+tests/

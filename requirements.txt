@@ -1,9 +1,17 @@
-streamlit>=1.35.0
+# NiceGUI-Stack (Phase 6)
+nicegui>=3.12
+httpx[http2]>=0.27
+cachetools>=5.3
+
+# Daten + Geo
+pandas>=2.1.0
+pyarrow>=14.0.0
 geopandas>=0.14.0
 shapely>=2.0.0
-pandas>=2.1.0
+feedparser>=6.0.0
+
+# Streamlit-Bestand (für app.py auf diesem Branch noch nötig — wird in Phase 7 entfernt)
+streamlit>=1.35.0
 folium>=0.16.0
 altair>=5.2.0
 requests>=2.31.0
-feedparser>=6.0.0
-pyarrow>=14.0.0

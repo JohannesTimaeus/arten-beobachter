@@ -128,6 +128,36 @@ Größte technische Hürde. NiceGUIs `ui.leaflet`:
 
 ---
 
+## Phase-6-Ergebnisse (2026-05-19)
+
+PWA-Hülle gebaut, Docker-Deployment auf HuggingFace vorbereitet.
+
+**PWA-Bausteine** (alle unter `static/`):
+- `manifest.json` — Name „Arten-Beobachter", Theme-Color `#1565c0`,
+  Standalone-Display, Hintergrund-Farbe `#0a1635` (passend zum Icon)
+- `service-worker.js` — minimal, kein aggressives Caching (Daten sollen
+  frisch sein); installiert sich, übernimmt sofort, Network-First
+- `icons/icon-{180,192,512}.png` + maskable-Varianten 192/512 +
+  Favicons 32/64 — aus 1024 × 1024-Bild zugeschnitten
+- `app_nicegui.py` → `ui.add_head_html(shared=True)` hängt Manifest-Link,
+  Theme-Meta, Apple-Touch-Icon, Favicons und SW-Registrierung in jeden
+  Page-Head; Favicon-URL über `/static/icons/favicon-64.png` an `ui.run`
+
+**Docker-Bausteine:**
+- `Dockerfile` — python:3.13-slim, libgeos/libproj/libgdal, User 1000,
+  Port 7860, CMD `python app_nicegui.py`
+- `.dockerignore` — schließt Caches, Tests, Docs aus
+- `README.md` — neuer YAML-Frontmatter mit `sdk: docker`, `app_port: 7860`
+
+**HuggingFace-Space:** `Sueamit/Arten-Beobachter` (Docker SDK), separater
+Space neben der bestehenden Streamlit-Variante `Sueamit/species-noticias`.
+
+**NiceGUI-3.x-Detail:**
+- `ui.add_head_html` muss `shared=True` haben, wenn parallel `@ui.page`
+  benutzt wird; sonst RuntimeError beim Start.
+
+---
+
 ## Phase-5-Ergebnisse (2026-05-18)
 
 Folium → ``ui.leaflet`` ersetzt. Browser-Test bestätigt: Karte rendert,
