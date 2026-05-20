@@ -1,8 +1,13 @@
-"""Async Nominatim-Geocoder mit Disk-Cache.
+"""Async Geocoding via Photon (Komoot) — schneller Nominatim-Ersatz.
 
-Nominatim erlaubt max. 1 Request/Sekunde — daher werden auch async-Calls
-über ein ``asyncio.Lock`` serialisiert. Parallelität entsteht woanders;
-hier ist Höflichkeit gegenüber dem OpenStreetMap-Service Pflicht.
+Photon ist ein freier OSM-basierter Geocoding-Dienst von Komoot
+(https://photon.komoot.io). Anders als Nominatim hat er kein hartes
+1-Request/Sekunde-Limit — wir bleiben aber höflich bei ca. 200 ms
+Mindestabstand (≈ 5 req/s), seriell über ein asyncio.Lock.
+
+Cache-Format (data/geocache.json) ist unverändert:
+``{"<lowercased_query>": [lat, lon]}``  oder  ``null`` für negative Treffer.
+Damit funktionieren bestehende 3 000+ Cache-Einträge weiter.
 """
 
 from __future__ import annotations
@@ -15,8 +20,19 @@ from pathlib import Path
 from .http_client import get_client
 
 _CACHE_FILE = Path(__file__).parent.parent / "data" / "geocache.json"
-_NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-_USER_AGENT = "SpeciesInMedia/1.0 (research app; contact: timaeus.johannes@gmail.com)"
+
+# Photon-Endpunkt (komoot-hosted; OSM-Lizenz)
+_PHOTON_URL = "https://photon.komoot.io/api"
+
+# Höflichkeitspause zwischen Live-Anfragen. Photon kennt offiziell kein
+# strenges Limit, in der Praxis sind 5 req/s problemlos.
+_MIN_GAP_S = 0.20
+
+_USER_AGENT = (
+    "SpeciesInMedia/1.0 "
+    "(https://huggingface.co/spaces/Sueamit/Arten-Beobachter; "
+    "contact: timaeus.johannes@gmail.com)"
+)
 
 
 def _load_cache() -> dict:
@@ -30,59 +46,93 @@ def _load_cache() -> dict:
 
 def _save_cache(cache: dict) -> None:
     _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = _CACHE_FILE.with_suffix(_CACHE_FILE.suffix + ".tmp")
+    tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(_CACHE_FILE)
 
 
 _cache: dict = _load_cache()
 _last_request_time: float = 0.0
 _rate_lock = asyncio.Lock()
 
+# Cache-Schreibvorgänge bündeln: nicht nach jedem Treffer flushen, sondern
+# alle ``_FLUSH_EVERY`` neuen Einträge. Vor Programmende sollte einmal
+# ``flush_cache`` aufgerufen werden (siehe app.on_shutdown).
+_FLUSH_EVERY = 20
+_dirty_count = 0
+
+
+def flush_cache() -> None:
+    """Schreibe ausstehende Änderungen auf die Platte."""
+    global _dirty_count
+    if _dirty_count:
+        _save_cache(_cache)
+        _dirty_count = 0
+
 
 async def geocode(place_name: str) -> tuple[float, float] | None:
     """Return (lat, lon) for a place name, or None if not found.
 
-    Cache-Hits umgehen das Rate-Limit. Nur echte Nominatim-Calls werden
-    via Lock serialisiert + 1.1s Mindestabstand eingehalten.
+    Cache-Hits umgehen das Rate-Limit. Nur echte Photon-Calls werden
+    via Lock serialisiert mit ~200 ms Mindestabstand.
     """
-    global _last_request_time
+    global _last_request_time, _dirty_count
 
     key = place_name.lower().strip()
+    if not key:
+        return None
     if key in _cache:
         val = _cache[key]
         return tuple(val) if val else None
 
     async with _rate_lock:
-        # Innerhalb der Lock: Rate-Limit prüfen, Request senden, Zeitstempel setzen
+        # Mindestabstand wahren
         elapsed = time.time() - _last_request_time
-        if elapsed < 1.1:
-            await asyncio.sleep(1.1 - elapsed)
+        if elapsed < _MIN_GAP_S:
+            await asyncio.sleep(_MIN_GAP_S - elapsed)
 
+        # Photon-Parameter:
+        # - q:    Suchstring
+        # - limit: nur ein Treffer
+        # - lang:  bevorzugt deutschsprachige Treffer; Photon fällt auf
+        #          en zurück, wenn de nicht verfügbar
         params = {
-            "q": place_name,
-            "format": "json",
+            "q":     place_name,
             "limit": 1,
-            "accept-language": "de,en",
+            "lang":  "de",
         }
         headers = {"User-Agent": _USER_AGENT}
 
         try:
-            resp = await get_client().get(_NOMINATIM_URL, params=params, headers=headers, timeout=10)
+            resp = await get_client().get(
+                _PHOTON_URL, params=params, headers=headers, timeout=10,
+            )
             resp.raise_for_status()
-            results = resp.json()
+            data = resp.json()
             _last_request_time = time.time()
 
-            if results:
-                lat = float(results[0]["lat"])
-                lon = float(results[0]["lon"])
-                _cache[key] = [lat, lon]
-                _save_cache(_cache)
-                return lat, lon
-            else:
-                _cache[key] = None
-                _save_cache(_cache)
-                return None
+            features = data.get("features") or []
+            if features:
+                coords = features[0].get("geometry", {}).get("coordinates")
+                if coords and len(coords) >= 2:
+                    # Photon liefert [lon, lat] — wir speichern [lat, lon]
+                    lon, lat = float(coords[0]), float(coords[1])
+                    _cache[key] = [lat, lon]
+                    _dirty_count += 1
+                    if _dirty_count >= _FLUSH_EVERY:
+                        flush_cache()
+                    return lat, lon
+
+            # Kein Treffer → negativen Eintrag setzen, damit wir nicht
+            # wiederholt anfragen.
+            _cache[key] = None
+            _dirty_count += 1
+            if _dirty_count >= _FLUSH_EVERY:
+                flush_cache()
+            return None
+
         except Exception as e:
-            print(f"[Geocoder] error for '{place_name}': {e}")
+            print(f"[Photon] error for '{place_name}': {e}")
             _last_request_time = time.time()
             return None
 

@@ -132,18 +132,52 @@ def build_filter_drawer(
               .props("color=primary")
               .classes("w-full")
         )
-        # Progress-Balken ist immer sichtbar (idle = 0 %). Eigene CSS-Höhe +
-        # Rahmen, damit auch die leere Spur sofort erkennbar ist.
-        refs["progress"] = (
-            ui.linear_progress(value=0, size="14px", show_value=False)
-              .props("color=primary track-color=grey-5 rounded")
-              .classes("w-full mt-2")
-              .style("border:1px solid #999; border-radius:4px; overflow:hidden")
+
+        # ── Zwei deutlich sichtbare Phasen-Balken ──────────────────────────
+        # Phase 1: Datenabruf von den APIs.
+        # Phase 2: Geokodierung der Ortsangaben.
+        # Beide Balken haben weiße Karten mit klarem Rahmen + sind 22 px hoch,
+        # damit der Fortschritt auf einen Blick erkennbar ist.
+
+        _BAR_HEIGHT = "22px"
+        _BAR_STYLE  = (
+            "border:1.5px solid #888; border-radius:6px; "
+            "background:#f1f3f5; overflow:hidden"
         )
-        refs["progress_label"] = (
-            ui.label("0 %").classes("text-caption text-grey-8 mt-1 self-center")
-        )
-        refs["status"] = ui.label("").classes("text-caption text-grey-7")
+
+        # Phase 1 — Abruf
+        with ui.column().classes("w-full mt-3 gap-1"):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("📥 Abruf der Quellen").classes(
+                    "text-body2 text-grey-9 font-medium"
+                )
+                refs["fetch_count"] = ui.label("0/0").classes(
+                    "text-body2 text-grey-9 font-mono"
+                )
+            refs["fetch_bar"] = (
+                ui.linear_progress(value=0, size=_BAR_HEIGHT, show_value=False)
+                  .props("color=primary track-color=grey-4 rounded")
+                  .classes("w-full").style(_BAR_STYLE)
+            )
+
+        # Phase 2 — Geokodierung
+        with ui.column().classes("w-full mt-3 gap-1"):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("📍 Geokodierung").classes(
+                    "text-body2 text-grey-9 font-medium"
+                )
+                refs["geo_count"] = ui.label("–").classes(
+                    "text-body2 text-grey-9 font-mono"
+                )
+            refs["geo_bar"] = (
+                ui.linear_progress(value=0, size=_BAR_HEIGHT, show_value=False)
+                  .props("color=positive track-color=grey-4 rounded")
+                  .classes("w-full").style(_BAR_STYLE)
+            )
+
+        # Untere Statuszeile + Uhrzeit
+        refs["status"]  = ui.label("Bereit.").classes("text-caption text-grey-8 mt-3")
+        refs["elapsed"] = ui.label("").classes("text-caption text-grey-7")
 
         ui.separator().classes("mt-3")
         ui.label(

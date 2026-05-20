@@ -16,7 +16,11 @@ _BASE = "https://api.inaturalist.org/v1/observations"
 # Bounding box covering Europe (mainland + islands)
 _EU_BBOX = {"swlat": 34.5, "swlng": -31.3, "nelat": 71.5, "nelng": 40.2}
 
-_MAX_PAGES = 3   # up to 600 observations per fetch
+# Safety-Cap: bis zu 50 Seiten × 200 = 10 000 Beobachtungen pro Abruf.
+# Die Schleife bricht früher ab, sobald die API weniger als _PER_PAGE
+# liefert oder ``total_results`` erreicht ist — so kostet eine kleine
+# Anfrage trotzdem nur eine Seite.
+_MAX_PAGES = 50
 _PER_PAGE  = 200
 
 

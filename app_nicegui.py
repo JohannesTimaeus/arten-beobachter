@@ -16,6 +16,7 @@ from pathlib import Path
 
 from nicegui import app, ui
 
+from api.geocoder    import flush_cache as flush_geocache
 from api.http_client import close_client, init_client
 from ui.pages        import register_pages
 
@@ -74,6 +75,9 @@ async def _startup():
 
 @app.on_shutdown
 async def _shutdown():
+    # Geocache bei Shutdown sicher rausschreiben (sonst gehen die letzten
+    # bis zu _FLUSH_EVERY neuen Cache-Einträge verloren).
+    flush_geocache()
     await close_client()
 
 

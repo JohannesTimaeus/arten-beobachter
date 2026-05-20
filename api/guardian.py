@@ -60,7 +60,7 @@ async def fetch_articles(
     query: str,
     date_from: str,
     date_to: str,
-    max_pages: int = 2,
+    max_pages: int = 10,                        # bis zu 2000 Artikel/Section
     sections: list[str] | None = None,
 ) -> list[dict]:
     """Fetch articles from The Guardian for a query.

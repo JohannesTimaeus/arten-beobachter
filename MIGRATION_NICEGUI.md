@@ -128,6 +128,85 @@ Größte technische Hürde. NiceGUIs `ui.leaflet`:
 
 ---
 
+## Datenpipeline-Härtung (2026-05-21)
+
+Nach Browser-Tests von Phase 6 fielen mehrere schwerwiegende Probleme auf:
+„Bar klebt bei 95 %", „keine Daten obwohl Quellen fertig", „GBIF-Timeout",
+„iNat/GBIF-Zahlen konstant trotz längerem Zeitraum". Diese Runde:
+
+**UI-Klarheit**
+- Drawer hat jetzt **zwei separate Progress-Balken** (Abruf + Geokodierung),
+  je 22 px hoch mit Rahmen; diskrete `done/total`-Zähler statt Zeit-
+  Schätzungen, die häufig daneben lagen. Bar bleibt nie mehr bei 95 % kleben
+- „Art auswählen" als floating-label im Dropdown
+- Bei Timeout zeigt UI den **echten Stand**, nicht „100 % fertig"
+
+**Robustheit**
+- `services/cache.py` liest defensiv: korrupte Parquet-Dateien werden zu
+  `.corrupt` umbenannt, kein Crash mehr
+- `services/cache.py` schreibt **atomar** via `tmp → replace`, abgebrochene
+  Schreibvorgänge hinterlassen keine halben Dateien mehr
+- `dashboard.load()` liefert **Teilergebnisse bei Timeout** (300 s Cap)
+  inkl. Banner welche Quellen gefehlt haben
+
+**Geocoding 4× schneller**
+- Nominatim → **Photon** (komoot-hosted, OSM-Daten, ~200 ms statt 1.1 s
+  Mindestabstand). 200 Live-Calls dauern ~40 s statt 220 s
+- Geocoding aus dem Per-Source-Pfad **rausgezogen**: globaler Pass mit
+  gemeinsamem Budget nach allen Fetches
+- Cache-First: bei jedem Run werden zuerst alle Treffer aus
+  `data/geocache.json` (~3 400 Einträge) ohne API-Call eingetragen
+- Disk-Cache wird beim Shutdown explizit geflusht
+  (`api.geocoder.flush_cache` in `on_shutdown`)
+
+**Datenmengen**
+| Quelle | vorher | jetzt | Mechanismus |
+|--------|--------|-------|-------------|
+| iNat | 600 | bis 10 000 | 50 Pages sequentiell, break bei `total_results` |
+| GBIF | 1 500 | bis 6 000 + Warnung | erste Page liefert `count`, Rest parallel mit Sem(5), Cap weil API > Offset 15 000 hängt |
+| Bluesky | 100/Term | bis 1 000/Term | Cursor-Pagination eingebaut (war komplett gefehlt!) |
+| Guardian | 400/Section | bis 2 000/Section | `max_pages` 2 → 10 |
+| Mastodon | 200/Tag | bis 1 000/Tag | `_MAX_PAGES` 5 → 25 |
+| RSS/Kommunen | feed-abhängig | unverändert | natürliche Limits |
+
+**GBIF-Cap-Warnung**
+GBIFs Search-API kann Offsets über ~15 000 nicht effizient bedienen
+(empirisch verifiziert mit Vespa velutina, count=41 974). Daher Cap bei
+6 000 mit explizitem Banner-Hinweis im UI wenn `total > geladen + 100`:
+„GBIF: 6 000 von 41 974 verfügbaren Records geladen (14 %) — Zeitraum
+verkürzen für vollständigere Daten."
+
+**Beispiel-Performance** (Wolf 6 Monate, leerer Geocache):
+| | vorher | jetzt |
+|--|-------|------|
+| Laufzeit | 341 s | **63 s** |
+| Zeilen | 1 372 | **3 092** |
+| Geokodiert | 1 345 | **3 047** |
+
+## Offene Punkte für die nächste Sitzung
+
+**Strategien für vollständige Jahresdaten:**
+
+GBIFs Offset-Limit verhindert das Holen aller Records in einem Schritt
+sobald `count > ~15 000`. Mögliche Lösungen für lange Zeiträume:
+
+1. **Date-Range-Chunking** — Anfrage in z. B. 2-Wochen-Stücke splitten,
+   pro Chunk bleibt `count` unter 15 000. Bei „Wolf 1 Jahr" wären das
+   26 Chunks à 1-2 s = ~30-60 s + Geocoding.
+2. **Inkrementelles Caching** — pro `(Art × Quelle)` den letzten
+   erfolgreich abgerufenen Datumsbereich speichern; bei jedem Lauf nur
+   den neuen Zeitraum nachfetchen und mit dem bestehenden Cache mergen.
+3. **GBIF Occurrence-Download-API** (asynchron, dauert 1-5 min pro Job
+   serverseitig): für sehr große Anfragen ein eigener Pfad mit
+   Job-Polling. Für interaktive UI wahrscheinlich zu langsam.
+4. **Pre-fetch beim App-Start** — typische Anfragen (jede Art × letzte
+   12 Monate) im Hintergrund vorhalten und beim ersten User-Klick sofort
+   liefern.
+
+→ Hier morgen die Optionen abwägen und entscheiden.
+
+---
+
 ## Phase-6-Ergebnisse (2026-05-19)
 
 PWA-Hülle gebaut, Docker-Deployment auf HuggingFace vorbereitet.

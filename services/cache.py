@@ -40,10 +40,25 @@ def load_articles(
     date_to: str,
     languages: list[str],
 ) -> pd.DataFrame | None:
+    """Lade einen Cache-Eintrag. Bei korrupten Parquet-Dateien gibt es
+    einen Cache-Miss zurück und die defekte Datei wird beiseite geräumt,
+    damit der nächste Save sauber neu schreiben kann.
+    """
     path = _cache_path(species_key, date_from, date_to, languages)
     if not path.exists():
         return None
-    return pd.read_parquet(path)
+    try:
+        return pd.read_parquet(path)
+    except Exception as e:
+        # Datei könnte durch abgebrochene Schreibvorgänge defekt sein.
+        # Wir verschieben sie in eine .corrupt-Datei (kein Verlust) und
+        # liefern einen Cache-Miss, sodass die Pipeline neu fetcht.
+        print(f"[cache] korrupter Eintrag {path.name}: {e}")
+        try:
+            path.rename(path.with_suffix(path.suffix + ".corrupt"))
+        except Exception:
+            pass
+        return None
 
 
 def save_articles(
@@ -53,9 +68,16 @@ def save_articles(
     date_to: str,
     languages: list[str],
 ) -> None:
+    """Atomarer Schreibzugriff: erst in .tmp schreiben, dann umbenennen.
+
+    So bleibt nie eine halbgeschriebene Parquet-Datei zurück, selbst wenn
+    der Server während des Schreibens abbricht.
+    """
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
     path = _cache_path(species_key, date_from, date_to, languages)
-    df.to_parquet(path, index=False)
+    tmp  = path.with_suffix(path.suffix + ".tmp")
+    df.to_parquet(tmp, index=False)
+    tmp.replace(path)              # atomarer Move auf POSIX
 
 
 def list_cached_queries() -> list[str]:

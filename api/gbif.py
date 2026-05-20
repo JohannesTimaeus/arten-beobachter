@@ -9,14 +9,33 @@ from __future__ import annotations
 
 import asyncio
 
+import httpx
+
 from .http_client import get_client
 
 _BASE = "https://api.gbif.org/v1/occurrence/search"
 _PER_PAGE  = 300
-_MAX_PAGES = 5   # up to 1500 records per fetch
+# WICHTIG: GBIFs Search-API kann Offsets > ~15 000 nicht performant
+# bedienen — Pages mit offset 15000+ hängen praktisch unendlich
+# (empirisch getestet 2026-05-21 mit Vespa velutina, count=41 974).
+# Daher cappen wir bei 20 Seiten × 300 = 6 000 Records pro Abruf.
+# Wer mehr will, muss den Zeitraum verkürzen oder eine separate
+# GBIF-Download-Request stellen.
+_MAX_PAGES = 20
+
+# Fehlerklassen, bei denen ein Retry sinnvoll ist (transiente Probleme,
+# meist Server-Disconnect aus dem httpx-Keep-Alive-Pool).
+_RETRYABLE = (
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.PoolTimeout,
+    httpx.ConnectError,
+)
 
 
-async def _fetch_page(taxon_key: int, date_from: str, date_to: str, page: int) -> dict:
+async def _fetch_page(taxon_key: int, date_from: str, date_to: str, page: int,
+                       max_retries: int = 2) -> dict:
     params = {
         "taxonKey":      taxon_key,
         "continent":     "EUROPE",
@@ -26,36 +45,82 @@ async def _fetch_page(taxon_key: int, date_from: str, date_to: str, page: int) -
         "limit":         _PER_PAGE,
         "offset":        page * _PER_PAGE,
     }
-    resp = await get_client().get(_BASE, params=params)
-    resp.raise_for_status()
-    return resp.json()
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            resp = await get_client().get(_BASE, params=params)
+            resp.raise_for_status()
+            return resp.json()
+        except _RETRYABLE as e:
+            last_exc = e
+            if attempt < max_retries:
+                # Exponential backoff: 0.4 s, 1.2 s
+                await asyncio.sleep(0.4 * (3 ** attempt))
+                continue
+            raise
+    assert last_exc is not None  # für mypy
+    raise last_exc
 
 
 async def fetch_observations(
     taxon_key: int,
     date_from: str,
     date_to: str,
-) -> list[dict]:
-    """Fetch GBIF occurrences for a taxon key within Europe.
+) -> tuple[list[dict], int]:
+    """Fetch GBIF occurrences smart-parallel.
 
-    Alle Pages parallel; Reihenfolge der Ergebnisse bleibt erhalten durch
-    sortierte Aggregation nach Page-Index.
+    Liefert ``(results, total_count)``: die zurückgegebenen Records UND
+    die GBIF-eigene Gesamtzahl. So kann die UI eine Warnung anzeigen,
+    wenn der Cap unter dem tatsächlichen Volumen liegt.
+
+    Strategie:
+      1. Erste Seite holen → ``count`` ermitteln.
+      2. Nötige Seitenanzahl berechnen, gedeckelt durch ``_MAX_PAGES``.
+      3. Alle übrigen Seiten parallel mit individuellem Timeout —
+         Pages über Offset ~15 000 würden sonst hängen.
     """
-    tasks = [_fetch_page(taxon_key, date_from, date_to, p) for p in range(_MAX_PAGES)]
+    try:
+        first = await _fetch_page(taxon_key, date_from, date_to, 0)
+    except Exception as e:
+        print(f"[GBIF] erste Seite fehlgeschlagen: {e}")
+        return [], 0
+
+    all_results: list[dict] = list(first.get("results", []))
+    total       = int(first.get("count", 0))
+    end_of_recs = first.get("endOfRecords", True)
+
+    if end_of_recs or total <= _PER_PAGE:
+        return all_results, total
+
+    needed_pages = min(_MAX_PAGES, -(-total // _PER_PAGE))
+    remaining    = list(range(1, needed_pages))
+    if not remaining:
+        return all_results, total
+
+    # Konkurrenz auf 5 begrenzen — GBIF lässt zwar viele Anfragen zu,
+    # bei 20+ gleichzeitigen Calls fielen einzelne Pages aber still aus.
+    sem = asyncio.Semaphore(5)
+
+    async def _safe_page(p: int):
+        async with sem:
+            try:
+                return await asyncio.wait_for(
+                    _fetch_page(taxon_key, date_from, date_to, p),
+                    timeout=25.0,
+                )
+            except asyncio.TimeoutError:
+                return TimeoutError(f"page {p} > 25s")
+
+    tasks   = [_safe_page(p) for p in remaining]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    all_results: list[dict] = []
-    for page, data in enumerate(results):
-        if isinstance(data, Exception):
-            print(f"[GBIF] page {page} error: {data}")
-            # Folgepages könnten trotzdem Daten enthalten; nicht abbrechen
+    for page_idx, data in zip(remaining, results):
+        if isinstance(data, BaseException):
+            print(f"[GBIF] page {page_idx} error: {data}")
             continue
-        page_results = data.get("results", [])
-        all_results.extend(page_results)
-        # Wenn Seite leer oder vor _PER_PAGE endet, gibt es danach nichts mehr
-        # Diese Optimierung nutzen wir nicht (alle Pages laufen parallel),
-        # aber wir filtern leere Pages still aus.
-    return all_results
+        all_results.extend(data.get("results", []))
+
+    return all_results, total
 
 
 _INAT_DATASET_KEY = "50c9509d-22c7-4a22-a47d-8c48425ef4a7"

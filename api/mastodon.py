@@ -14,7 +14,9 @@ from .http_client import get_client
 
 _INSTANCES  = ["mastodon.social", "mastodon.green"]
 _PAGE_LIMIT = 40   # max per request (Mastodon API cap)
-_MAX_PAGES  = 5    # per (instance × hashtag) to avoid hammering
+# Bis zu 25 × 40 = 1000 Posts pro (Instanz × Tag). Schleife bricht früh
+# ab, sobald date_from-Schwelle erreicht ist oder die API leer liefert.
+_MAX_PAGES  = 25
 
 
 def _strip_html(html: str) -> str:

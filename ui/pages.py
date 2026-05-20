@@ -13,19 +13,9 @@ from nicegui import app, ui
 
 from services.dashboard  import MediaDashboard
 
-# Erfahrungswerte aus Phase-1-Tests (in Sekunden, frisch ohne Cache).
-# Cache-Hits bringen die Schätzung nicht durcheinander, weil die echte
-# Source-Completion den geschätzten Fortschritt zurückzieht (max-Fusion).
-_SOURCE_SECONDS = {
-    "inat":     8.0,
-    "gbif":     3.0,
-    "guardian": 3.0,
-    "bluesky":  4.0,
-    "mastodon": 2.0,
-    "rss":      2.0,
-    "kommunen": 2.0,
-}
-_DEFAULT_WEIGHT = 2.0
+# Zwei separate Balken: Fetch zählt fertige Quellen, Geocode zählt
+# verarbeitete Adressen. Keine Zeitvorhersagen mehr — die lagen bei
+# großen Datensätzen häufig daneben und der Balken klebte bei 95 %.
 from ui.components       import (
     build_error_banner,
     build_filter_drawer,
@@ -116,44 +106,47 @@ def register_pages(env: dict[str, str]) -> None:
                 ui.notify("Bitte mindestens eine Sprache wählen.", type="warning")
                 return
 
+            n_sources    = len(active_sources)
             drawer_refs["load_button"].props("loading")
             drawer_refs["load_button"].props("disable")
-            drawer_refs["progress"].set_value(0)
-            drawer_refs["progress_label"].set_text("0 %")
+            drawer_refs["fetch_bar"].set_value(0)
+            drawer_refs["fetch_bar"].props("stripe")             # animierte Streifen
+            drawer_refs["fetch_count"].set_text(f"0/{n_sources}")
+            drawer_refs["geo_bar"].set_value(0)
+            drawer_refs["geo_bar"].props(remove="stripe")
+            drawer_refs["geo_count"].set_text("wartet …")
+            drawer_refs["status"].set_text("Starte Abruf …")
+            drawer_refs["elapsed"].set_text("")
 
-            # ── Realistische Fortschrittsschätzung ─────────────────────────
-            #
-            # Idee: Wir kennen typische Laufzeiten pro Quelle (frisch). Der
-            # Balken steigt ZEITBASIERT linear gegen 95 %; jeder fertige
-            # Quellen-Aufruf legt sein Gewicht in die "abgeschlossene"
-            # Schale. Der angezeigte Wert ist das Maximum aus beiden — so
-            # bleibt der Balken bei schnellen Quellen nicht hängen und
-            # springt bei langsamen nicht.
-            weights = {s: _SOURCE_SECONDS.get(s, _DEFAULT_WEIGHT) for s in active_sources}
-            total_weight = max(sum(weights.values()), 0.1)
-            done_weight  = {"value": 0.0}
             start_t      = time.monotonic()
-            est_total    = total_weight
+            ticker_alive = {"value": True}
 
-            drawer_refs["status"].set_text(f"Starte Abruf… (~{est_total:.0f}s)")
-
-            def tick():
+            def tick_elapsed():
+                if not ticker_alive["value"]:
+                    return
                 elapsed = time.monotonic() - start_t
-                time_frac = min(elapsed / est_total, 0.95)
-                done_frac = done_weight["value"] / total_weight
-                frac = max(time_frac, done_frac)
-                drawer_refs["progress"].set_value(frac)
-                drawer_refs["progress_label"].set_text(
-                    f"{int(frac * 100)} % · {elapsed:.0f}s / ~{est_total:.0f}s"
-                )
+                drawer_refs["elapsed"].set_text(f"⏱ {elapsed:.0f} s")
 
-            ticker = ui.timer(0.25, tick)
+            ticker = ui.timer(0.5, tick_elapsed)
 
-            async def progress(source: str, done: int, total: int):
-                done_weight["value"] += weights.get(source, _DEFAULT_WEIGHT)
-                drawer_refs["status"].set_text(
-                    f"{done}/{total} · {source} ({weights.get(source, _DEFAULT_WEIGHT):.0f}s)"
-                )
+            geo_started = {"value": False}
+
+            async def progress(stage_name: str, label: str, done: int, total: int):
+                if stage_name == "fetch":
+                    drawer_refs["fetch_bar"].set_value(done / max(total, 1))
+                    drawer_refs["fetch_count"].set_text(f"{done}/{total}")
+                    drawer_refs["status"].set_text(f"✓ {label} fertig")
+                    if done == total:
+                        drawer_refs["fetch_bar"].props(remove="stripe")
+                elif stage_name == "geocode":
+                    if not geo_started["value"]:
+                        geo_started["value"] = True
+                        drawer_refs["geo_bar"].props("stripe")
+                    drawer_refs["geo_bar"].set_value(done / max(total, 1))
+                    drawer_refs["geo_count"].set_text(f"{done}/{total}")
+                    drawer_refs["status"].set_text(
+                        f"Geokodiere Ortsangaben …  ({done}/{total})"
+                    )
 
             try:
                 data = await dashboard.load(
@@ -165,16 +158,51 @@ def register_pages(env: dict[str, str]) -> None:
                     progress=progress,
                 )
             except Exception as e:
+                ticker_alive["value"] = False
                 ticker.deactivate()
+                drawer_refs["fetch_bar"].props(remove="stripe")
+                drawer_refs["geo_bar"].props(remove="stripe")
                 ui.notify(f"Unerwarteter Fehler: {e}", type="negative")
                 drawer_refs["load_button"].props(remove="loading disable")
-                drawer_refs["progress"].set_value(0)
-                drawer_refs["progress_label"].set_text("0 %")
+                drawer_refs["status"].set_text("Fehler — siehe Banner.")
                 return
 
+            ticker_alive["value"] = False
             ticker.deactivate()
-            drawer_refs["progress"].set_value(1.0)
-            drawer_refs["progress_label"].set_text("100 %")
+            elapsed = time.monotonic() - start_t
+
+            drawer_refs["fetch_bar"].props(remove="stripe")
+            drawer_refs["geo_bar"].props(remove="stripe")
+
+            n_done_sources = len(data.per_source)
+
+            if data.timed_out:
+                # Echten Stand zeigen, keine Schönfärberei
+                drawer_refs["fetch_bar"].set_value(n_done_sources / max(n_sources, 1))
+                drawer_refs["fetch_count"].set_text(f"{n_done_sources}/{n_sources}")
+                if geo_started["value"]:
+                    # Geocoding war angefangen → Balken auf den letzten Stand
+                    pass
+                else:
+                    drawer_refs["geo_count"].set_text("nicht erreicht")
+                drawer_refs["status"].set_text(
+                    f"⚠ Timeout nach {elapsed:.0f}s — Teilergebnis: {data.n_rows} Einträge"
+                )
+                drawer_refs["elapsed"].set_text(f"⏱ {elapsed:.0f} s · Timeout")
+                ui.notify(
+                    f"Timeout nach {elapsed:.0f}s — Anfrage zu umfangreich. "
+                    "Bitte Zeitraum verkürzen oder weniger Quellen wählen.",
+                    type="warning",
+                    timeout=10000,
+                )
+            else:
+                drawer_refs["fetch_bar"].set_value(1.0)
+                drawer_refs["fetch_count"].set_text(f"{n_sources}/{n_sources}")
+                drawer_refs["geo_bar"].set_value(1.0)
+                if not geo_started["value"]:
+                    drawer_refs["geo_count"].set_text("nicht nötig")
+                drawer_refs["status"].set_text(f"Fertig: {data.n_rows} Einträge")
+                drawer_refs["elapsed"].set_text(f"⏱ {elapsed:.0f} s gesamt")
 
             # ── UI aktualisieren ───────────────────────────────────────────────
             time_label.set_text(data.fetched_at.strftime("%H:%M:%S"))
@@ -195,7 +223,6 @@ def register_pages(env: dict[str, str]) -> None:
             )
 
             drawer_refs["load_button"].props(remove="loading disable")
-            drawer_refs["progress"].set_visibility(False)
             drawer_refs["status"].set_text(
                 f"✓ {data.n_rows} Einträge · {len(data.errors)} Fehler"
             )

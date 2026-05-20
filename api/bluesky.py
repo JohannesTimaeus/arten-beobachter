@@ -44,30 +44,60 @@ def _post_url(post: dict) -> str:
     return uri
 
 
+# Pro (term, lang) bis zu so vielen Posts sammeln. Hoch genug, dass auch
+# umfangreiche Themen komplett abgedeckt sind; gleichzeitig als Safety-
+# Net, falls die API endlos paginiert.
+_MAX_POSTS_PER_QUERY = 1000
+_PER_PAGE = 100
+
+
 async def _search(term: str, lang: str, since: str, until: str,
                   headers: dict, handle: str, app_password: str) -> list[dict]:
-    """Suche eine einzelne (term, lang)-Kombination, mit Token-Refresh bei 401."""
+    """Suche eine einzelne (term, lang)-Kombination mit Cursor-Pagination.
+
+    Bluesky's searchPosts liefert pro Seite max. 100 Posts und einen
+    ``cursor`` für die nächste Seite. Wir paginieren bis kein cursor mehr
+    kommt oder ``_MAX_POSTS_PER_QUERY`` erreicht ist.
+    """
     client = get_client()
-    params: dict = {"q": term, "limit": 100, "since": since, "until": until}
-    if lang != "all":
-        params["lang"] = lang
-    try:
-        resp = await client.get(_SEARCH_URL, params=params, headers=headers, timeout=15)
-        if resp.status_code == 401:
-            token = await _login(handle, app_password)
-            if not token:
-                return []
-            headers = {"Authorization": f"Bearer {token}"}
+    collected: list[dict] = []
+    cursor: str | None = None
+    while True:
+        params: dict = {"q": term, "limit": _PER_PAGE, "since": since, "until": until}
+        if lang != "all":
+            params["lang"] = lang
+        if cursor:
+            params["cursor"] = cursor
+        try:
             resp = await client.get(_SEARCH_URL, params=params, headers=headers, timeout=15)
-        resp.raise_for_status()
-        posts = resp.json().get("posts", [])
-        for p in posts:
-            p["_term"] = term
-            p["_lang"] = lang
-        return posts
-    except Exception as e:
-        print(f"[Bluesky] error term='{term}' lang={lang}: {e}")
-        return []
+            if resp.status_code == 401:
+                token = await _login(handle, app_password)
+                if not token:
+                    break
+                headers = {"Authorization": f"Bearer {token}"}
+                resp = await client.get(_SEARCH_URL, params=params, headers=headers, timeout=15)
+            resp.raise_for_status()
+            data   = resp.json()
+            posts  = data.get("posts", [])
+            cursor = data.get("cursor")
+            for p in posts:
+                p["_term"] = term
+                p["_lang"] = lang
+            collected.extend(posts)
+        except Exception as e:
+            print(f"[Bluesky] error term='{term}' lang={lang}: {e}")
+            break
+
+        # Abbruchkriterien: API liefert kein cursor mehr ODER weniger als
+        # eine volle Seite ODER Safety-Cap erreicht.
+        if not cursor or len(posts) < _PER_PAGE:
+            break
+        if len(collected) >= _MAX_POSTS_PER_QUERY:
+            break
+        # Fairer Abstand zwischen Folge-Anfragen
+        await asyncio.sleep(0.1)
+
+    return collected
 
 
 async def fetch_posts(
