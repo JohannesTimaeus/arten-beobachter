@@ -18,6 +18,7 @@ from nicegui import app, ui
 
 from api.geocoder    import flush_cache as flush_geocache
 from api.http_client import close_client, init_client
+from services         import hub_cache
 from ui.pages        import register_pages
 
 
@@ -71,6 +72,12 @@ ENV = _load_env()
 @app.on_startup
 async def _startup():
     init_client()
+    # Persistenten Cache vom HF Hub Dataset ziehen, falls Token da ist.
+    # Schlägt das fehl, läuft die App trotzdem an — wir leben dann mit
+    # dem lokalen Stand. Ergebnis loggen, damit man im Server-Output
+    # sieht warum der Cache leer ist.
+    res = await hub_cache.pull()
+    print(f"[hub_cache] pull: {res}")
 
 
 @app.on_shutdown

@@ -3,6 +3,9 @@ nicegui>=3.12
 httpx[http2]>=0.27
 cachetools>=5.3
 
+# Persistent cache sync (Phase 8) — optional, App läuft auch ohne
+huggingface_hub>=1.0
+
 # Daten + Geo
 pandas>=2.1.0
 pyarrow>=14.0.0
