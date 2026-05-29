@@ -34,9 +34,15 @@ import pandas as pd
 
 from api import bluesky, gbif, guardian, inat, kommunen, mastodon, rss
 from services import cache as cache_service
+from services import persistent_cache
 from services.geocoding import DEFAULT_MAX_NEW_GEOCODES, add_locations
 
 from species_config import SPECIES
+
+# Quellen mit persistentem Cache (per (species, source) ein Parquet,
+# Records stabil über die Zeit, Dedupe via URL). Andere Quellen nutzen
+# weiterhin den klassischen Request-basierten Cache.
+_PERSISTENT_SOURCES = {"inat", "gbif"}
 
 # Quellen, die bereits GPS-Koordinaten liefern → kein Geocoding nötig
 _COORD_SOURCES = {"inat", "gbif"}
@@ -52,11 +58,12 @@ SOURCE_LABELS = {
     "kommunen": "Kommunen 🏛️",
 }
 
-# Hard-Limit für einen einzelnen load()-Lauf. Wird der überschritten, gibt
-# es ein Teilergebnis + Fehler-Banner. 300 s ist großzügig genug für
-# umfangreiche Anfragen (z. B. Asiatische Hornisse 6 Monate), aber kappt
-# wirklich endlose Hänger.
-DEFAULT_LOAD_TIMEOUT_S = 300
+# Hard-Limit für einen einzelnen load()-Lauf. Wird der überschritten,
+# gibt es ein Teilergebnis + Fehler-Banner. 900 s deckt auch große
+# Backfill-Anfragen (z. B. Asiatische Hornisse 5 Monate ≈ 36 000 GBIF-
+# Records → 8-10 min) ab. Persistent-Cache speichert Teilfortschritt im
+# `finally`-Block, deshalb ist auch ein Timeout-Abbruch nicht verloren.
+DEFAULT_LOAD_TIMEOUT_S = 900
 
 # (stage, label, done, total) — stage ∈ {"fetch", "geocode"}
 ProgressCallback = Callable[[str, str, int, int], None | Awaitable[None]]
@@ -134,9 +141,16 @@ class MediaDashboard:
         date_from: str,
         date_to: str,
         languages: list[str],
-    ) -> tuple[pd.DataFrame, str | None]:
-        """Reiner API-Call → (DataFrame, optional warning). KEIN Geocoding hier."""
+    ) -> tuple[pd.DataFrame, str | None, bool]:
+        """Reiner API-Call → (DataFrame, warning, complete).
+
+        ``complete=True``: API hat alle Records des Zeitraums geliefert.
+        ``complete=False``: nur Teilergebnis (z. B. Sub-Chunks bei GBIF
+        gescheitert) — Persistent-Cache darf den Bereich NICHT als
+        abgedeckt markieren.
+        """
         warning: str | None = None
+        complete = True
         if source == "inat":
             raw  = await inat.fetch_observations(
                 cfg["inat_taxon"], date_from, date_to,
@@ -149,17 +163,24 @@ class MediaDashboard:
                 cfg["gbif_taxon_key"], date_from, date_to,
             )
             rows = gbif.to_rows(raw, species_key)
-            # Warnung wenn GBIF mehr Records hätte. Wir checken jeden
-            # nennenswerten Gap (>100 Records) — das erfasst sowohl
-            # die Cap-Erschöpfung als auch stille Page-Verluste.
-            if total > len(rows) + 100:
-                ratio = 100 * len(rows) / max(total, 1)
-                warning = (
-                    f"GBIF: {len(rows):,} von {total:,} verfügbaren Records "
-                    f"geladen ({ratio:.0f} %). "
-                    "GBIF-Pagination hat ein API-Limit bei Offset >15 000 — "
-                    "Zeitraum verkürzen für vollständigere Daten."
-                ).replace(",", ".")
+            # Vollständigkeit: Roh-Records von GBIF vs deren Gesamtzahl.
+            # `to_rows`-Filter (iNat-Duplikate, fehlende Koordinaten)
+            # kommt erst danach — die Differenz ist normal und ≠ Verlust.
+            if total > len(raw) + 100:
+                complete = False
+                ratio = 100 * len(raw) / max(total, 1)
+                if len(raw) == 0:
+                    warning = (
+                        f"GBIF: 0 von {total:,} Records geladen — Fetch "
+                        "ist komplett fehlgeschlagen. Erneut klicken oder "
+                        "Zeitraum verkürzen."
+                    ).replace(",", ".")
+                else:
+                    warning = (
+                        f"GBIF: {len(raw):,} von {total:,} Records geladen "
+                        f"({ratio:.0f} %). Einzelne Sub-Chunks haben Records "
+                        "nicht geliefert -- erneut klicken zieht sie nach."
+                    ).replace(",", ".")
 
         elif source == "bluesky":
             raw  = await bluesky.fetch_posts(
@@ -193,7 +214,7 @@ class MediaDashboard:
         else:
             raise ValueError(f"Unbekannte Quelle: {source}")
 
-        return _to_df(rows), warning
+        return _to_df(rows), warning, complete
 
     # ── ein Quellen-Job: Cache → Fetch (ohne Geocoding) ────────────────────────
 
@@ -208,10 +229,17 @@ class MediaDashboard:
     ) -> SourceResult:
         t0 = time.perf_counter()
         cfg = SPECIES[species_key]
+
+        # iNat/GBIF: persistenter (Art × Quelle)-Cache, Gap-only-Fetch.
+        if source in _PERSISTENT_SOURCES:
+            return await self._run_one_persistent(
+                species_key, source, cfg, date_from, date_to, languages, refresh, t0,
+            )
+
+        # Medien-Quellen: klassischer Request-basierter Cache.
         clang = _cache_langs(source, languages)
         cache_key = f"{species_key}__{source}"
 
-        # 1. Cache-Lookup (wenn nicht refresh)
         if not refresh:
             cached = cache_service.load_articles(cache_key, date_from, date_to, clang)
             if cached is not None:
@@ -223,9 +251,8 @@ class MediaDashboard:
                     duration_s=time.perf_counter() - t0,
                 )
 
-        # 2. Fetch
         try:
-            df, warning = await self._fetch_source(species_key, cfg, source, date_from, date_to, languages)
+            df, warning, _complete = await self._fetch_source(species_key, cfg, source, date_from, date_to, languages)
         except Exception as e:
             return SourceResult(
                 species_key=species_key, source=source,
@@ -233,12 +260,97 @@ class MediaDashboard:
                 duration_s=time.perf_counter() - t0,
             )
 
-        # 3. Geocoding läuft jetzt GLOBAL nach allen Fetches → hier KEIN add_locations
-        # 4. Cache schreiben passiert ebenfalls nach Geocoding (in load())
-
+        # Geocoding + Cache-Save passieren global in load() nach allen Fetches.
         return SourceResult(
             species_key=species_key, source=source, df=df,
             warning=warning,
+            duration_s=time.perf_counter() - t0,
+        )
+
+    async def _run_one_persistent(
+        self,
+        species_key: str,
+        source: str,
+        cfg: dict,
+        date_from: str,
+        date_to: str,
+        languages: list[str],
+        refresh: bool,
+        t0: float,
+    ) -> SourceResult:
+        """Persistent-Cache-Pfad für iNat/GBIF.
+
+        Ablauf:
+          1. Bestehenden Cache laden.
+          2. Gaps zwischen User-Range und Cache-Coverage berechnen (inkl.
+             Refresh-Tail für spät eingetragene Records).
+          3. Wenn ``refresh=True``: ganze User-Range als Gap behandeln.
+          4. Gaps live fetchen, mit Cache mergen+dedupen, persistieren.
+          5. Cache auf User-Range gefiltert zurückgeben.
+        """
+        state = persistent_cache.load(species_key, source)
+
+        if refresh:
+            gaps: list[tuple[str, str]] = [(date_from, date_to)]
+        else:
+            gaps = persistent_cache.compute_gaps(date_from, date_to, state)
+
+        warnings: list[str] = []
+        new_frames: list[pd.DataFrame] = []
+        successful_ranges: list[tuple[str, str]] = []
+        had_error = False
+
+        try:
+            for g_from, g_to in gaps:
+                try:
+                    df, warn, complete = await self._fetch_source(
+                        species_key, cfg, source, g_from, g_to, languages,
+                    )
+                except Exception as e:
+                    # Fetch-Fehler dieses Gaps protokollieren, nicht zur
+                    # Coverage zählen (nächster Lauf zieht ihn nach).
+                    warnings.append(
+                        f"{source} {g_from}…{g_to}: {type(e).__name__}: {e}"
+                    )
+                    had_error = True
+                    continue
+                # Coverage nur bei vollständigem Fetch erweitern. Ein
+                # unvollständiger Fetch (z. B. GBIF-Sub-Chunks gescheitert)
+                # darf den Bereich NICHT als abgedeckt markieren — sonst
+                # rufen wir die fehlenden Records nie nach.
+                if complete:
+                    successful_ranges.append((g_from, g_to))
+                else:
+                    had_error = True
+                if not df.empty:
+                    new_frames.append(df)
+                if warn:
+                    warnings.append(warn)
+        finally:
+            # Auch bei Cancellation (z. B. Dashboard-Timeout) Fortschritt
+            # persistieren — sonst ist die ganze Arbeit verloren.
+            if successful_ranges or new_frames:
+                new_df = (
+                    pd.concat(new_frames, ignore_index=True)
+                    if new_frames else pd.DataFrame()
+                )
+                merged = persistent_cache.merge_dedupe(state.df, new_df)
+                state = persistent_cache.save(
+                    species_key, source, merged,
+                    fetched_ranges=successful_ranges,
+                    existing_coverage=state.coverage,
+                )
+
+        visible = persistent_cache.filter_to_range(state.df, date_from, date_to)
+        # ``from_cache=True``: kein Live-Fetch nötig gewesen oder fehlgeschlagen.
+        from_cache = not gaps or (had_error and not successful_ranges)
+
+        return SourceResult(
+            species_key=species_key,
+            source=source,
+            df=visible,
+            warning="; ".join(warnings) if warnings else None,
+            from_cache=from_cache,
             duration_s=time.perf_counter() - t0,
         )
 
@@ -387,8 +499,12 @@ class MediaDashboard:
                 )
 
         # ── Stage 3: Cache-Save für frische, nicht-leere Ergebnisse ────────────
+        # Persistent-Cache-Quellen (iNat/GBIF) haben schon in _run_one_persistent
+        # gespeichert — hier nur die klassischen Request-Cache-Quellen.
         for r in results:
             if r.from_cache or r.error or r.df.empty:
+                continue
+            if r.source in _PERSISTENT_SOURCES:
                 continue
             try:
                 clang = _cache_langs(r.source, languages)

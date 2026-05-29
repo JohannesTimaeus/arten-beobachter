@@ -7,3 +7,4 @@ src/__pycache__/
 *.pyo
 huggingface_token.txt
 *.eml
+data/persistent_cache/
