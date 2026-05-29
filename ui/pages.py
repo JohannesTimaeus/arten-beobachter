@@ -25,6 +25,7 @@ from ui.components       import (
     update_kpis,
 )
 from ui.country_view     import build_country_chart, update_country_chart
+from ui.info_view        import build_info_view
 from ui.list_view        import build_article_grid, update_grid
 from ui.map_view         import build_article_map, update_map
 from ui.timeline_view    import build_timeline_chart, update_timeline
@@ -71,6 +72,7 @@ def register_pages(env: dict[str, str]) -> None:
                 t_timeline = ui.tab("📈 Zeitverlauf")
                 t_list     = ui.tab("📋 Liste")
                 t_country  = ui.tab("🌍 Länder")
+                t_info     = ui.tab("ℹ️ Info")
 
             with ui.tab_panels(tabs, value=t_map).classes("w-full"):
                 with ui.tab_panel(t_map):
@@ -82,6 +84,8 @@ def register_pages(env: dict[str, str]) -> None:
                 with ui.tab_panel(t_country):
                     country_chart = build_country_chart()
                     country_caption = ui.label("").classes("text-caption text-grey-7")
+                with ui.tab_panel(t_info):
+                    build_info_view()
 
         # ── Lade-Aktion ────────────────────────────────────────────────────────
 
