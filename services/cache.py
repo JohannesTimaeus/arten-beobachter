@@ -1,8 +1,8 @@
-"""Parquet-basierter Disk-Cache für Artikel-DataFrames.
+"""Parquet-basierter Disk-Cache für Medienquellen-DataFrames.
 
-API-kompatibel zu ``src/media_cache.py`` — gleiches Pfad-Schema, gleicher
-Schlüssel. Bewusst synchron: nur lokales Datei-I/O, blockiert den
-Event-Loop für 1-2 ms.
+Bewusst synchron: nur lokales Datei-I/O, blockiert den Event-Loop für
+1-2 ms. Für iNat/GBIF nutzt das Dashboard stattdessen den persistenten
+(species × source)-Cache in ``services/persistent_cache.py``.
 """
 
 from __future__ import annotations

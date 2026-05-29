@@ -128,6 +128,30 @@ Größte technische Hürde. NiceGUIs `ui.leaflet`:
 
 ---
 
+## Phase-7-Ergebnisse (2026-05-29)
+
+**Cutover abgeschlossen.** NiceGUI-Variante ist seit ~10 Tagen produktiv
+auf `Sueamit/Arten-Beobachter` (HF Docker Space), die ursprüngliche
+Streamlit-Variante bleibt unangetastet als separater Space
+`Sueamit/species-noticias`.
+
+Wir haben uns gegen das ``app_streamlit_legacy.py``-Archivieren
+entschieden und stattdessen klar geschnitten:
+
+- ``app.py`` (Streamlit-Entry-Point) gelöscht
+- ``src/`` (alle synchronen Datenquellen-Clients + `media_cache.py` +
+  `media_map.py` + `geocoder.py`) gelöscht
+- ``src/text_extractor.py`` als einzige weiter genutzte Datei in
+  ``services/text_extractor.py`` umgezogen
+- ``tests/compare_*.py`` (Phase-1-Equivalenz-Tests, haben ihren Zweck
+  erfüllt) gelöscht
+- ``requirements.txt`` um ``streamlit``, ``folium``, ``altair``,
+  ``requests`` bereinigt — Docker-Image deutlich schlanker
+- Rollback bei Bedarf via ``git revert`` möglich, da Phase 7 als ein
+  Commit angelegt ist
+
+---
+
 ## Datenpipeline-Härtung (2026-05-21)
 
 Nach Browser-Tests von Phase 6 fielen mehrere schwerwiegende Probleme auf:

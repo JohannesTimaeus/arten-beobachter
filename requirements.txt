@@ -1,9 +1,9 @@
-# NiceGUI-Stack (Phase 6)
+# NiceGUI + async HTTP
 nicegui>=3.12
 httpx[http2]>=0.27
 cachetools>=5.3
 
-# Persistent cache sync (Phase 8) — optional, App läuft auch ohne
+# Persistent cache sync — optional, App läuft auch ohne
 huggingface_hub>=1.0
 
 # Daten + Geo
@@ -12,9 +12,3 @@ pyarrow>=14.0.0
 geopandas>=0.14.0
 shapely>=2.0.0
 feedparser>=6.0.0
-
-# Streamlit-Bestand (für app.py auf diesem Branch noch nötig — wird in Phase 7 entfernt)
-streamlit>=1.35.0
-folium>=0.16.0
-altair>=5.2.0
-requests>=2.31.0

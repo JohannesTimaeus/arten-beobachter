@@ -3,7 +3,7 @@ geokodiert sie über Nominatim mit Sprach-Centroid als Fallback.
 
 Wrapper um:
 - ``api.geocoder.geocode_first`` (HTTP-Call mit Cache + Rate-Limit)
-- ``src.text_extractor.extract_location_hints`` (Regex-NER)
+- ``services.text_extractor.extract_location_hints`` (Regex-NER)
 - ``species_config.LANGUAGE_CENTROIDS`` (Sprach-Centroid-Fallback)
 
 **Wichtig (Phase 7 Fix):** Nominatim ist auf 1 Request/Sekunde gedrosselt
@@ -24,7 +24,7 @@ import pandas as pd
 
 from api.geocoder import _cache as _geocache  # nur zum Cache-Check, kein Schreiben
 from api.geocoder import geocode_first
-from src.text_extractor import extract_location_hints
+from services.text_extractor import extract_location_hints
 
 from species_config import LANGUAGE_CENTROIDS
 
