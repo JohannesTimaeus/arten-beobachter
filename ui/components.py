@@ -47,7 +47,9 @@ def init_state(storage: dict, env: dict[str, str]) -> dict:
         "kommunen": True,
         "guardian": bool(env.get("GUARDIAN_API_KEY")),
     })
-    storage.setdefault("date_from", (today - timedelta(days=180)).isoformat())
+    # 30 Tage als Default — der häufigste Use-Case ist „was läuft
+    # gerade?". Längere Zeiträume bleiben dank persistentem Cache schnell.
+    storage.setdefault("date_from", (today - timedelta(days=30)).isoformat())
     storage.setdefault("date_to",   today.isoformat())
     storage.setdefault("languages", ["de", "en"])
     return storage

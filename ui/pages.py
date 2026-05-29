@@ -205,24 +205,35 @@ def register_pages(env: dict[str, str]) -> None:
                 drawer_refs["elapsed"].set_text(f"⏱ {elapsed:.0f} s gesamt")
 
             # ── UI aktualisieren ───────────────────────────────────────────────
-            time_label.set_text(data.fetched_at.strftime("%H:%M:%S"))
-            query_caption.set_text(
-                f"{data.date_from} – {data.date_to} · "
-                f"{data.n_rows} Einträge in {data.total_duration_s:.1f}s · "
-                f"{sum(1 for r in data.per_source if r.from_cache)}/{len(data.per_source)} aus Cache"
-            )
-            update_kpis(kpi_refs, data.df)
-            update_error_banner(err_refs, data.errors)
-            update_map(map_refs, data.df)
-            update_timeline(timeline_chart, data.df)
-            update_grid(article_grid, data.df)
-            n_country = update_country_chart(country_chart, data.df)
-            country_caption.set_text(
-                f"{n_country} verortete Einträge auf Top-20-Ländern verteilt." if n_country
-                else "Keine verorteten Einträge."
-            )
-
-            drawer_refs["load_button"].props(remove="loading disable")
-            drawer_refs["status"].set_text(
-                f"✓ {data.n_rows} Einträge · {len(data.errors)} Fehler"
-            )
+            # Try/finally garantiert, dass der Lade-Button auch bei einem
+            # Render-Fehler in einem der Update-Calls wieder freigegeben
+            # wird (sonst bleibt die App optisch hängen, obwohl die Daten
+            # da sind).
+            try:
+                time_label.set_text(data.fetched_at.strftime("%H:%M:%S"))
+                query_caption.set_text(
+                    f"{data.date_from} – {data.date_to} · "
+                    f"{data.n_rows} Einträge in {data.total_duration_s:.1f}s · "
+                    f"{sum(1 for r in data.per_source if r.from_cache)}/{len(data.per_source)} aus Cache"
+                )
+                update_kpis(kpi_refs, data.df)
+                update_error_banner(err_refs, data.errors)
+                update_map(map_refs, data.df)
+                update_timeline(timeline_chart, data.df)
+                update_grid(article_grid, data.df)
+                n_country = update_country_chart(country_chart, data.df)
+                country_caption.set_text(
+                    f"{n_country} verortete Einträge auf Top-20-Ländern verteilt." if n_country
+                    else "Keine verorteten Einträge."
+                )
+                drawer_refs["status"].set_text(
+                    f"✓ {data.n_rows} Einträge · {len(data.errors)} Fehler"
+                )
+            except Exception as e:
+                ui.notify(f"Render-Fehler: {type(e).__name__}: {e}",
+                          type="negative", timeout=8000)
+                drawer_refs["status"].set_text(
+                    f"⚠ Daten geladen, aber Anzeige fehlerhaft: {type(e).__name__}"
+                )
+            finally:
+                drawer_refs["load_button"].props(remove="loading disable")
