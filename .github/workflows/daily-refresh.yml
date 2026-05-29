@@ -1,0 +1,95 @@
+name: Daily cache refresh
+
+# Holt jede Nacht das Delta der letzten 30 Tage für alle 6 Arten ×
+# {inat, gbif} und pusht den aktualisierten Cache ins HF Hub Dataset.
+# Dadurch hat ein nach einem Container-Restart neu pullender HF Space
+# immer einen aktuellen Stand, ohne dass ein User darauf warten muss.
+#
+# Voraussetzung: das Repo-Secret HF_TOKEN ist gesetzt (Write-Token auf
+# das Cache-Dataset Sueamit/arten-beobachter-cache).
+
+on:
+  schedule:
+    # 03:00 UTC = 04:00/05:00 mitteleuropäische Zeit (sommer/winter).
+    # Vor europäischer Morgennutzung, nach den meisten US-Auswertungen.
+    - cron: '0 3 * * *'
+  workflow_dispatch:  # erlaubt manuellen Start zum Testen
+
+# Verhindert parallele Runs (zwei zeitgleiche Pushes ins selbe Dataset
+# führen sonst zu Konflikten).
+concurrency:
+  group: cache-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Pull current cache from HF Hub Dataset
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -c "
+          import asyncio
+          from services import hub_cache
+          res = asyncio.run(hub_cache.pull())
+          print('pull:', res)
+          if not res['ok']:
+              raise SystemExit(f'pull failed: {res[\"reason\"]}')
+          "
+
+      - name: Fetch delta (last 30 days)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          DATE_FROM=$(date -u -d '30 days ago' +%Y-%m-%d)
+          DATE_TO=$(date -u +%Y-%m-%d)
+          echo "delta window: $DATE_FROM .. $DATE_TO"
+          python tools/backfill.py \
+            --from "$DATE_FROM" --to "$DATE_TO" \
+            --sources inat,gbif \
+            --year-chunk 1 \
+            --chunk-timeout 1200
+
+      - name: Push updated cache to HF Hub Dataset
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          DATE_TO=$(date -u +%Y-%m-%d)
+          python tools/push_cache.py -m "Daily refresh $DATE_TO"
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Cache state nach diesem Run" >> $GITHUB_STEP_SUMMARY
+          echo '' >> $GITHUB_STEP_SUMMARY
+          echo '| File | Rows | Coverage |' >> $GITHUB_STEP_SUMMARY
+          echo '|---|---:|---|' >> $GITHUB_STEP_SUMMARY
+          python -c "
+          import json, glob
+          from pathlib import Path
+          for meta_path in sorted(glob.glob('data/persistent_cache/*.meta.json')):
+              try:
+                  m = json.loads(Path(meta_path).read_text())
+                  name = Path(meta_path).stem.replace('.meta', '')
+                  cov = m.get('coverage', [])
+                  cov_str = ', '.join(f'{a}…{b}' for a, b in cov) or '–'
+                  print(f'| {name} | {m.get(\"n_rows\", \"?\"):,} | {cov_str} |')
+              except Exception as e:
+                  print(f'| {meta_path} | (read error) | {e} |')
+          " >> $GITHUB_STEP_SUMMARY
