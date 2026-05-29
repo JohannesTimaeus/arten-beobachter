@@ -18,7 +18,6 @@ delegiert. Diese Methoden tragen Funktions-Callbacks (``pointToLayer``,
 
 from __future__ import annotations
 
-import html
 import json
 
 import pandas as pd
@@ -30,6 +29,12 @@ from species_config     import SPECIES
 _COORD_SOURCES = {"inat", "gbif"}
 _MEDIA_BLUE = "#1565c0"
 _FALLBACK_SPECIES_COLOR = "#1a7a4a"
+
+# Notfall-Cap pro Layer: nur falls Marker-Clustering im Browser
+# komplett versagt. Mit Leaflet.markercluster + chunkedLoading sind
+# realistisch 100 000+ Punkte handhabbar; bis dorthin greift dieser
+# Cap nicht. Liste/Country-View nutzen weiterhin den vollen Datensatz.
+_MAX_MARKERS_PER_LAYER = 200_000
 
 _CARTO_TILES = "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png"
 _CARTO_OPTIONS = {
@@ -50,7 +55,20 @@ _SOURCE_LABELS_LONG = {
 
 # Pfad zum benutzerdefinierten JS-Helper; muss in app_nicegui.py via
 # app.add_static_files("/static", ...) ausgeliefert werden.
-HELPER_URL = "/static/sm_leaflet_helpers.js"
+# Versions-Suffix im DATEINAMEN (Firefox cached static files aggressiv,
+# Query-Strings verträgt NiceGUIs Resource-Loader nicht). Bei einer
+# inkompatiblen Schema-Änderung im Helper: Datei kopieren auf
+# sm_leaflet_helpers_v{N+1}.js und hier den Pfad bumpen.
+HELPER_URL = "/static/sm_leaflet_helpers_v2.js"
+
+# Leaflet.markercluster (CDN, gepinnte Version) — Plugin liefert
+# L.markerClusterGroup mit chunkedLoading, das selbst >100 000 Punkte
+# nicht-blockierend einsortiert. Reihenfolge: CSS zuerst, dann JS, dann
+# unser Helper, damit smRebuildOverlays L.markerClusterGroup vorfindet.
+_CLUSTER_VERSION = "1.5.3"
+_CLUSTER_CSS = f"https://unpkg.com/leaflet.markercluster@{_CLUSTER_VERSION}/dist/MarkerCluster.css"
+_CLUSTER_CSS_DEFAULT = f"https://unpkg.com/leaflet.markercluster@{_CLUSTER_VERSION}/dist/MarkerCluster.Default.css"
+_CLUSTER_JS = f"https://unpkg.com/leaflet.markercluster@{_CLUSTER_VERSION}/dist/leaflet.markercluster.js"
 
 
 # ── Karte initialisieren ───────────────────────────────────────────────────────
@@ -59,18 +77,36 @@ HELPER_URL = "/static/sm_leaflet_helpers.js"
 def build_article_map() -> dict:
     """Erzeuge die Karte. Refs zurück, mit ``update_map(refs, df)`` befüllen."""
     refs: dict = {}
+    refs["render_mode"] = "canvas"  # "cluster" | "canvas"
+    refs["last_df"] = None
+
+    def _on_mode_change(e):
+        refs["render_mode"] = e.value
+        if refs.get("last_df") is not None:
+            update_map(refs, refs["last_df"])
+
     with ui.card().classes("w-full p-0"):
         with ui.row().classes("w-full items-center px-3 py-2 bg-grey-2"):
             ui.icon("map").classes("text-primary")
             ui.label("Karte").classes("text-h6")
             ui.space()
+            ui.toggle(
+                {"canvas": "Punktteppich", "cluster": "Cluster"},
+                value="canvas",
+                on_change=_on_mode_change,
+            ).props("dense").classes("text-caption")
             refs["status"] = ui.label("").classes("text-caption text-grey-7")
 
         m = (
             ui.leaflet(
                 center=(51.0, 10.0),
                 zoom=4,
-                additional_resources=[HELPER_URL],
+                additional_resources=[
+                    _CLUSTER_CSS,
+                    _CLUSTER_CSS_DEFAULT,
+                    _CLUSTER_JS,
+                    HELPER_URL,
+                ],
             )
             .classes("w-full")
             .style("height: 600px")
@@ -92,6 +128,9 @@ def build_article_map() -> dict:
 def update_map(refs: dict, df: pd.DataFrame) -> None:
     """Befülle die Karte mit Overlay-Layern aus df."""
     m: ui.leaflet = refs["map"]
+    # Den letzten df merken, damit der Render-Mode-Toggle ohne neuen
+    # Daten-Fetch umschalten kann.
+    refs["last_df"] = df
 
     # Vor neuem Datenstand: alte Layer raus, Tile-Layer neu setzen
     # (clear_layers entfernt auch unsere Tile).
@@ -130,7 +169,9 @@ def update_map(refs: dict, df: pd.DataFrame) -> None:
         plotted["data_source"] = "unknown"
 
     specs = _build_layer_specs(plotted)
-    m.run_map_method(":smRebuildOverlays", json.dumps(specs))
+    mode = refs.get("render_mode", "cluster")
+    payload = {"mode": mode, "layers": specs}
+    m.run_map_method(":smRebuildOverlays", json.dumps(payload))
 
     refs["status"].set_text(
         f"{len(plotted)}/{len(df)} verortet · {len(specs)} Layer"
@@ -140,8 +181,26 @@ def update_map(refs: dict, df: pd.DataFrame) -> None:
 # ── Layer-Specs für JS-Helper ──────────────────────────────────────────────────
 
 
+def _sample_for_map(grp: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Downsample über _MAX_MARKERS_PER_LAYER. Liefert (df, n_total)."""
+    total = len(grp)
+    if total <= _MAX_MARKERS_PER_LAYER:
+        return grp, total
+    return grp.sample(n=_MAX_MARKERS_PER_LAYER, random_state=42), total
+
+
+def _layer_name(prefix: str, n_shown: int, n_total: int) -> str:
+    if n_shown < n_total:
+        return f"{prefix} ({n_shown:,} von {n_total:,})".replace(",", ".")
+    return f"{prefix} ({n_total:,})".replace(",", ".")
+
+
 def _build_layer_specs(plotted: pd.DataFrame) -> list[dict]:
-    """Pro (Quelle × Art) ein Spec für smRebuildOverlays."""
+    """Pro (Quelle × Art) ein Spec für smRebuildOverlays.
+
+    Über ``_MAX_MARKERS_PER_LAYER`` wird zufällig downsampelt — sonst
+    erstickt Leaflet/Browser an zu vielen SVG-Knoten.
+    """
     specs: list[dict] = []
 
     occ_df   = plotted[plotted["data_source"].isin(_COORD_SOURCES)]
@@ -150,8 +209,10 @@ def _build_layer_specs(plotted: pd.DataFrame) -> list[dict]:
     # Sortierung: Fundortdaten zuerst, dann Medien — passend zur Legenden-Reihenfolge
     for (dsrc, species_key), grp in occ_df.groupby(["data_source", "species_key"]):
         color = SPECIES.get(species_key, {}).get("color", _FALLBACK_SPECIES_COLOR)
+        shown, total = _sample_for_map(grp)
+        prefix = f"{_SOURCE_LABELS_LONG.get(dsrc, dsrc)} · {species_key}"
         specs.append({
-            "name":    f"{_SOURCE_LABELS_LONG.get(dsrc, dsrc)} · {species_key} ({len(grp)})",
+            "name":    _layer_name(prefix, len(shown), total),
             "style":   {
                 "radius":      5,
                 "fillColor":   color,
@@ -160,12 +221,14 @@ def _build_layer_specs(plotted: pd.DataFrame) -> list[dict]:
                 "fillOpacity": 1.0,
                 "opacity":     1.0,
             },
-            "geojson": _make_geojson(grp),
+            "geojson": _make_geojson(shown),
         })
 
     for (dsrc, species_key), grp in media_df.groupby(["data_source", "species_key"]):
+        shown, total = _sample_for_map(grp)
+        prefix = f"{_SOURCE_LABELS_LONG.get(dsrc, dsrc)} · {species_key}"
         specs.append({
-            "name":    f"{_SOURCE_LABELS_LONG.get(dsrc, dsrc)} · {species_key} ({len(grp)})",
+            "name":    _layer_name(prefix, len(shown), total),
             "style":   {
                 "radius":      7,
                 "fillColor":   _MEDIA_BLUE,
@@ -174,7 +237,7 @@ def _build_layer_specs(plotted: pd.DataFrame) -> list[dict]:
                 "fillOpacity": 0.55,
                 "opacity":     1.0,
             },
-            "geojson": _make_geojson(grp),
+            "geojson": _make_geojson(shown),
         })
 
     return specs
@@ -183,59 +246,38 @@ def _build_layer_specs(plotted: pd.DataFrame) -> list[dict]:
 # ── Popup-HTML + GeoJSON-Feature ───────────────────────────────────────────────
 
 
-def _popup_html(row: pd.Series) -> str:
-    title     = html.escape(str(row.get("title") or ""))[:200]
-    source    = html.escape(str(row.get("source_name") or ""))
-    dsrc      = _SOURCE_LABELS_LONG.get(row.get("data_source", ""), row.get("data_source", ""))
-    date      = str(row.get("published_date") or "")[:10]
-    url       = html.escape(str(row.get("url") or ""), quote=True)
-    loc       = html.escape(str(row.get("location_name") or ""))
-    desc      = html.escape(str(row.get("description") or ""))[:200]
-    photo_url = html.escape(str(row.get("photo_url") or ""), quote=True)
+def _popup_data(row: pd.Series) -> dict:
+    """Minimale Popup-Daten pro Record. Das HTML baut der Browser
+    erst beim Klick (siehe ``smBuildPopup`` in sm_leaflet_helpers.js).
 
-    loc_row   = f"<tr><td><b>Ort</b></td><td>{loc}</td></tr>" if loc else ""
-    desc_row  = (
-        f"<tr><td colspan='2' style='padding-top:4px;color:#555'>{desc}</td></tr>"
-        if desc else ""
-    )
-    photo_html = (
-        f"<img src='{photo_url}' style='width:100%;max-width:300px;"
-        f"border-radius:4px;margin-top:6px' "
-        f"onerror=\"this.style.display='none'\" />"
-        if photo_url else ""
-    )
-    title_html = (
-        f"<a href='{url}' target='_blank' rel='noopener' "
-        f"style='color:#1a4a8a;text-decoration:none'>"
-        f"<b>{title[:100]}</b></a>"
-        if url else f"<b>{title[:100]}</b>"
-    )
-    return (
-        f"<div style='font-size:12px;max-width:320px'>"
-        f"{title_html}"
-        f"<table style='margin-top:5px;width:100%'>"
-        f"<tr><td><b>Quelle</b></td><td>{html.escape(dsrc)} · {source}</td></tr>"
-        f"<tr><td><b>Datum</b></td><td>{date}</td></tr>"
-        f"{loc_row}{desc_row}"
-        f"</table>"
-        f"{photo_html}"
-        f"</div>"
-    )
+    Wir kürzen Title/Description aggressiv, damit der Gesamtpayload bei
+    70 000+ Records nicht explodiert. URL bleibt voll erhalten, weil
+    Klick-Ziel.
+    """
+    return {
+        "t":   str(row.get("title", "") or "")[:120],
+        "s":   str(row.get("source_name", "") or ""),
+        "ds":  str(row.get("data_source", "") or ""),
+        "d":   str(row.get("published_date", "") or "")[:10],
+        "u":   str(row.get("url", "") or ""),
+        "l":   str(row.get("location_name", "") or ""),
+        "x":   str(row.get("description", "") or "")[:160],
+        "p":   str(row.get("photo_url", "") or ""),
+    }
 
 
 def _make_geojson(grp: pd.DataFrame) -> dict:
+    """Schlanke GeoJSON-Repräsentation: pro Feature nur die rohen Daten,
+    Popup-HTML wird im Browser gebaut. Reduziert Payload um Faktor ~5
+    gegenüber pre-gerendertem HTML."""
     features = []
     for _, row in grp.iterrows():
-        title = str(row.get("title", ""))[:80]
         features.append({
             "type": "Feature",
             "geometry": {
                 "type":        "Point",
                 "coordinates": [float(row["lon"]), float(row["lat"])],
             },
-            "properties": {
-                "popup":   _popup_html(row),
-                "tooltip": title,
-            },
+            "properties": _popup_data(row),
         })
     return {"type": "FeatureCollection", "features": features}
