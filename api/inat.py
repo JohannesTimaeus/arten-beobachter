@@ -1,13 +1,26 @@
-"""Async iNaturalist v1 client.
+"""Async iNaturalist v1 client mit Cursor-Pagination.
 
-Strukturell identisch zu ``src/inat_client.py``, aber httpx.AsyncClient statt
-``requests``. ``to_rows()`` ist unverändert übernommen (reine Daten-
-Transformation, kein I/O).
+Hintergrund: iNats offset-Pagination (`page × per_page`) ist hart bei
+10 000 Records gedeckelt — Anfragen jenseits davon scheitern mit
+HTTP 422. Für dichte Arten/lange Zeiträume (Wolf, Branta canadensis
+in 12-Monats-Fenstern) verlieren wir damit still Daten.
+
+Cursor-Pagination via ``id_above=<last_id>`` + ``order_by=id,order=asc``
+hat **kein** Mengen-Limit; jede Page liefert die nächsten
+``_PER_PAGE`` Records mit ID > letztem gesehenen Wert. Loop bis die
+API weniger als ``_PER_PAGE`` zurückgibt (= letzte Seite).
+
+Nachteil: rein sequentiell (jede Page hängt vom Cursor der vorigen ab).
+Bei iNats üblichem Antwortverhalten und 0,2 s Höflichkeitspause sind
+das ~3 Pages/Sekunde, also ~36 000 Records/Minute — deutlich schneller
+als die alte 0,5-s-Pause-Variante.
 """
 
 from __future__ import annotations
 
 import asyncio
+
+import httpx
 
 from .http_client import get_client
 
@@ -16,12 +29,64 @@ _BASE = "https://api.inaturalist.org/v1/observations"
 # Bounding box covering Europe (mainland + islands)
 _EU_BBOX = {"swlat": 34.5, "swlng": -31.3, "nelat": 71.5, "nelng": 40.2}
 
-# Safety-Cap: bis zu 50 Seiten × 200 = 10 000 Beobachtungen pro Abruf.
-# Die Schleife bricht früher ab, sobald die API weniger als _PER_PAGE
-# liefert oder ``total_results`` erreicht ist — so kostet eine kleine
-# Anfrage trotzdem nur eine Seite.
-_MAX_PAGES = 50
-_PER_PAGE  = 200
+_PER_PAGE = 200
+
+# Höflichkeitspause zwischen Pages. iNat erlaubt offiziell ~100
+# Req/Min — 0,2 s liegt deutlich darunter und lässt anderen Clients
+# (z. B. parallele Species-Calls im Dashboard) genug Luft.
+_INTER_PAGE_DELAY = 0.2
+
+# Schutz vor Endlosschleifen falls die API komische Daten liefert.
+# 1 000 Pages × 200 = 200 000 Records, höher als realistisch für eine
+# einzelne (Art × 12 Monate)-Anfrage.
+_MAX_PAGES = 1_000
+
+_RETRYABLE_NET = (
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.PoolTimeout,
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+    httpx.ConnectTimeout,
+)
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+async def _fetch_page(params: dict, max_retries: int = 4) -> dict:
+    """Single page with retry on transient errors."""
+    last_exc: Exception | None = None
+    client = get_client()
+    for attempt in range(max_retries + 1):
+        try:
+            resp = await asyncio.wait_for(
+                client.get(_BASE, params=params),
+                timeout=30.0,
+            )
+            if resp.status_code in _RETRYABLE_STATUS:
+                last_exc = httpx.HTTPStatusError(
+                    f"HTTP {resp.status_code}", request=resp.request, response=resp,
+                )
+                if attempt < max_retries:
+                    await asyncio.sleep(0.5 * (3 ** attempt))
+                    continue
+                raise last_exc
+            resp.raise_for_status()
+            return resp.json()
+        except _RETRYABLE_NET as e:
+            last_exc = e
+            if attempt < max_retries:
+                await asyncio.sleep(0.5 * (3 ** attempt))
+                continue
+            raise
+        except asyncio.TimeoutError as e:
+            last_exc = e
+            if attempt < max_retries:
+                await asyncio.sleep(0.5 * (3 ** attempt))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 async def fetch_observations(
@@ -31,43 +96,47 @@ async def fetch_observations(
     quality_grade: str = "research",
     taxon_id: int | None = None,
 ) -> list[dict]:
-    """Fetch iNaturalist observations for a taxon within Europe.
+    """Fetch iNaturalist observations für ein Taxon innerhalb Europas.
 
-    Pagination bleibt sequentiell, weil wir aus ``total_results`` früh abbrechen
-    können sobald alle Datensätze geholt sind. Höflichkeitspause 0,5 s zwischen
-    Seiten — iNat-API hat keine harten Rate-Limits, aber wir bleiben fair.
+    Cursor-Pagination via ``id_above`` — kein 10 000-Limit, alle Records
+    im Zeitraum werden geholt. Sequentielle Loop, bricht bei Teilseite
+    oder leerer Antwort ab.
     """
-    client = get_client()
     all_results: list[dict] = []
+    last_id = 0
 
-    for page in range(1, _MAX_PAGES + 1):
+    for _ in range(_MAX_PAGES):
         params: dict = {
             "d1": date_from,
             "d2": date_to,
             "quality_grade": quality_grade,
             "per_page": _PER_PAGE,
-            "page": page,
-            "order": "desc",
-            "order_by": "observed_on",
+            "order": "asc",
+            "order_by": "id",
+            "id_above": last_id,
             **_EU_BBOX,
         }
         if taxon_id is not None:
             params["taxon_id"] = taxon_id
         else:
             params["taxon_name"] = taxon_name
+
         try:
-            resp = await client.get(_BASE, params=params)
-            resp.raise_for_status()
-            data = resp.json()
-            results = data.get("results", [])
-            all_results.extend(results)
-            total = data.get("total_results", 0)
-            if len(all_results) >= total or len(results) < _PER_PAGE:
-                break
+            data = await _fetch_page(params)
         except Exception as e:
-            print(f"[iNaturalist] error page {page}: {e}")
+            print(f"[iNaturalist] error at id_above={last_id}: "
+                  f"{type(e).__name__}: {e!s}")
             break
-        await asyncio.sleep(0.5)
+
+        results = data.get("results", [])
+        if not results:
+            break
+        all_results.extend(results)
+        last_id = results[-1].get("id", last_id)
+        if len(results) < _PER_PAGE:
+            break
+
+        await asyncio.sleep(_INTER_PAGE_DELAY)
 
     return all_results
 
